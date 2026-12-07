@@ -3,13 +3,14 @@
 Runs on the Vials-To-Rack tasks with privileged sim state (no leader arm needed):
 
     python -m sim_to_real_so101.scripts.ik_pick_place_agent --viz kit            # NoWalls-DR task
-    python -m sim_to_real_so101.scripts.ik_pick_place_agent --task Lerobot-So101-Teleop-Vials-To-Rack --episodes 5
+    python -m sim_to_real_so101.scripts.ik_pick_place_agent --task Lerobot-So101-Teleop-Vials-To-Rack --scenes 5
 
 Record a LeRobot dataset, one episode per vial (retries stay in the episode; a vial that is given up on
-is discarded). --num_envs runs that many copies of the scene in parallel, each recording its own episodes
-into the same dataset:
+is discarded). A scene (env reset) gives up to 3 dataset episodes per env; --num_dataset_episodes stops the
+run once that many are saved. --num_envs runs that many copies of the scene in parallel, each recording its
+own episodes into the same dataset:
 
-    python -m sim_to_real_so101.scripts.ik_pick_place_agent --episodes 20 --num_envs 4 \\
+    python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 50 --num_envs 4 \\
         --repo_id local/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
 
 Look for "[PICKPLACE]" (controller) and "[RACK]" (the task's own success check) in the log.
@@ -22,8 +23,13 @@ from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description="Scripted IK pick-and-place agent for the vials-to-rack tasks.")
 parser.add_argument("--task", type=str, default="Lerobot-So101-Teleop-Vials-To-Rack-NoWalls-DR", help="Name of the task.")
-parser.add_argument("--episodes", type=int, default=1,
-                    help="Number of scene batches (env resets) to run. When recording, every placed vial is its own dataset episode.")
+parser.add_argument("--scenes", type=int, default=None,
+                    help="Number of scenes (env resets, each with a new layout in every env) to run. Default: 1, or as "
+                         "many as --num_dataset_episodes needs.")
+parser.add_argument("--episodes", type=int, default=None,
+                    help="Deprecated alias for --scenes (it counts scenes, not dataset episodes).")
+parser.add_argument("--num_dataset_episodes", type=int, default=None,
+                    help="Stop once this many dataset episodes (placed vials, over all envs) have been saved. Needs recording.")
 parser.add_argument("--num_envs", type=int, default=1,
                     help="Parallel copies of the scene. All of them reset together once every env has finished its vials.")
 parser.add_argument("--env_spacing", type=float, default=None, help="Distance between env origins in metres (task default: 4).")
@@ -36,7 +42,7 @@ parser.add_argument("--render_preset", choices=["task", "fast"], default="task",
                          "and ambient occlusion and uses DLSS performance mode (cheaper, but the images look different).")
 parser.add_argument("--max_vials", type=int, default=None, help="Stop after placing this many vials per env (default: all).")
 parser.add_argument("--max_steps", type=int, default=None,
-                    help="Hard step cap per batch (default: none; a batch ends when every vial is placed or skipped).")
+                    help="Hard step cap per scene (default: none; a scene ends when every vial is placed or skipped).")
 parser.add_argument("--keep_terminations", action="store_true", default=False,
                     help="Keep the task's termination terms (the -Eval tasks time out after 7.5 s and end at the first placed vial).")
 parser.add_argument("--seed", type=int, default=101, help="Environment seed.")
@@ -129,7 +135,7 @@ class VialEpisodeRecorder:
     dataset writer (its background thread encodes and saves the queued episodes).
     """
 
-    def __init__(self, env, repo_id, repo_root, task_name, fps, buffer_s):
+    def __init__(self, env, repo_id, repo_root, task_name, fps, buffer_s, target=None):
         from sim_to_real_so101.utils.lerobot_interface import LeRobotSO101Interface
         from sim_to_real_so101.utils.lerobot_recorder import LeRobotRecorder
 
@@ -154,6 +160,7 @@ class VialEpisodeRecorder:
         self.overflow = [False] * n
         self.queued = 0
         self.saved_frames = 0
+        self.target = target  # stop after this many saved episodes (None: no limit)
         print(f"[RECORD] dataset {repo_root}, cameras {list(cameras)}, {fps} fps (every {self.stride} env steps), "
               f"{n} env(s)", flush=True)
 
@@ -179,7 +186,9 @@ class VialEpisodeRecorder:
             elif kind == "success" and self.active[i] == vial:
                 f = self.frames[i]
                 n = len(f["action"])
-                if self.overflow[i]:
+                if self.target_reached:
+                    self._drop(i, f"--num_dataset_episodes {self.target} already reached")
+                elif self.overflow[i]:
                     self._drop(i, f"longer than --record_buffer_s ({self.max_frames} frames)")
                 elif n == 0:
                     self._drop(i, "no frames")
@@ -192,7 +201,9 @@ class VialEpisodeRecorder:
                     })
                     self.queued += 1
                     self.saved_frames += n
-                    print(f"[RECORD{self._tag(i)}] episode saved: {vial}, {n} frames ({n / self.fps:.1f} s)", flush=True)
+                    progress = f"{self.queued}/{self.target}" if self.target else f"{self.queued}"
+                    print(f"[RECORD{self._tag(i)}] episode saved: {vial}, {n} frames ({n / self.fps:.1f} s) [{progress}]",
+                          flush=True)
                     self.active[i], self.frames[i] = None, None
 
     def capture(self, obs, actions, step):
@@ -218,10 +229,14 @@ class VialEpisodeRecorder:
     def iface_batch(self, q_rad):
         return np.stack([self.iface.get_raw_actions_from_radians(q.to(torch.float32)).numpy() for q in q_rad])
 
+    @property
+    def target_reached(self):
+        return self.target is not None and self.queued >= self.target
+
     def abort_open_episodes(self):
         for i, v in enumerate(self.active):
             if v is not None:
-                self._drop(i, "the batch ended before the vial was placed")
+                self._drop(i, "the scene ended before the vial was placed")
 
     def backlog(self):
         return self.writer.episode_queue.qsize()
@@ -240,6 +255,18 @@ class VialEpisodeRecorder:
 
 
 def main():
+    if args_cli.episodes is not None:
+        print("[WARNING]: --episodes counts scenes (env resets), not dataset episodes; it is now called --scenes. "
+              "Use --num_dataset_episodes to stop after a number of saved episodes.", flush=True)
+        if args_cli.scenes is None:
+            args_cli.scenes = args_cli.episodes
+    recording = all([args_cli.repo_id, args_cli.repo_root, args_cli.task_name])
+    if args_cli.num_dataset_episodes is not None and not recording:
+        raise SystemExit("[ERROR]: --num_dataset_episodes needs recording (--repo_id, --repo_root and --task_name)")
+    if args_cli.scenes is not None:
+        n_scenes = args_cli.scenes
+    else:
+        n_scenes = 10**9 if args_cli.num_dataset_episodes is not None else 1
     env_cfg = parse_env_cfg(args_cli.task, device=args_cli.device, num_envs=args_cli.num_envs)
     _configure(env_cfg)
     env = gym.make(args_cli.task, cfg=env_cfg)
@@ -252,21 +279,21 @@ def main():
         if not all([args_cli.repo_id, args_cli.repo_root, args_cli.task_name]):
             raise SystemExit("[ERROR]: recording needs --repo_id, --repo_root and --task_name")
         recorder = VialEpisodeRecorder(env, args_cli.repo_id, args_cli.repo_root, args_cli.task_name,
-                                       args_cli.record_fps, args_cli.record_buffer_s)
+                                       args_cli.record_fps, args_cli.record_buffer_s, target=args_cli.num_dataset_episodes)
 
     pp_cfg = PickPlaceCfg(max_attempts=args_cli.max_attempts, max_attempt_s=args_cli.max_attempt_s)
-    total_placed, total_steps, t_start = 0, 0, time.time()
-    for batch in range(args_cli.episodes):
+    total_placed, total_steps, n_batches, t_start = 0, 0, 0, time.time()
+    for batch in range(n_scenes):
         # reset inside inference mode: the task's grasp/placement terms keep state tensors that were
         # created during env.step() (inference mode) and are updated in place on reset
         with torch.inference_mode():
             obs, _ = env.reset()
         ctrls = [VialPickPlaceController(env, max_vials=args_cli.max_vials, cfg=pp_cfg, env_id=i) for i in range(n_envs)]
-        print(f"[INFO]: batch {batch} ({n_envs} env(s))", flush=True)
+        print(f"[INFO]: scene {batch} ({n_envs} env(s))", flush=True)
         step, t_batch = 0, time.time()
         while simulation_app.is_running():
             if args_cli.max_steps is not None and step >= args_cli.max_steps:
-                print(f"[WARNING]: batch {batch} hit --max_steps {args_cli.max_steps} before finishing", flush=True)
+                print(f"[WARNING]: scene {batch} hit --max_steps {args_cli.max_steps} before finishing", flush=True)
                 break
             with torch.inference_mode():
                 actions = torch.cat([c.step() for c in ctrls], 0)
@@ -280,9 +307,12 @@ def main():
             if args_cli.frames_dir and step % args_cli.frames_every == 0:
                 _save_frame(obs, os.path.join(args_cli.frames_dir, f"b{batch:02d}_{step:05d}.png"))
             if bool(terminated.any()) or bool(truncated.any()):
-                print(f"[INFO]: batch ended by the env at step {step} (terminated={bool(terminated.any())})", flush=True)
+                print(f"[INFO]: scene ended by the env at step {step} (terminated={bool(terminated.any())})", flush=True)
                 break
             if all(c.done for c in ctrls):
+                break
+            if recorder is not None and recorder.target_reached:
+                print(f"[INFO]: {recorder.queued} dataset episodes saved (--num_dataset_episodes), stopping", flush=True)
                 break
             step += 1
         if recorder is not None:
@@ -290,16 +320,19 @@ def main():
         placed = sum(len(c.placed) for c in ctrls)
         total_placed += placed
         total_steps += step
+        n_batches += 1
         dt = time.time() - t_batch
         for i, c in enumerate(ctrls):
             skipped = ", ".join(f"{n} ({r})" for n, r in c.skipped.items()) or "none"
-            print(f"[INFO]: batch {batch} env{i}: placed {c.placed}, skipped {skipped}", flush=True)
-        print(f"[INFO]: batch {batch}: {placed} vials in {step} steps, {dt:.0f} s wall "
+            print(f"[INFO]: scene {batch} env{i}: placed {c.placed}, skipped {skipped}", flush=True)
+        print(f"[INFO]: scene {batch}: {placed} vials in {step} steps, {dt:.0f} s wall "
               f"({step / max(dt, 1e-6):.1f} steps/s, {3600 * placed / max(dt, 1e-6):.0f} vials/h)"
               + (f", writer backlog {recorder.backlog()}" if recorder else ""), flush=True)
+        if recorder is not None and recorder.target_reached:
+            break
 
     wall = time.time() - t_start
-    print(f"[INFO]: placed {total_placed} vials over {args_cli.episodes} batch(es) x {n_envs} env(s) in {wall:.0f} s wall "
+    print(f"[INFO]: placed {total_placed} vials over {n_batches} scene(s) x {n_envs} env(s) in {wall:.0f} s wall "
           f"({3600 * total_placed / max(wall, 1e-6):.0f} vials/h)", flush=True)
     if recorder is not None:
         recorder.wait_until_written()
