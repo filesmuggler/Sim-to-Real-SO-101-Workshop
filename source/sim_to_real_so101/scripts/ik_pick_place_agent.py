@@ -277,7 +277,7 @@ def main():
         # keep each env's images the same as with one env (see utils/multi_env_render.py)
         n_lights = partition_env_lights(env)
         dof = compensate_tiled_dof(env)
-        print(f"[INFO]: {n_envs} envs: {n_lights} lights partitioned per env"
+        print(f"[INFO]: {n_envs} envs: {n_lights} lights tagged with their env's render partition"
               + (f", depth of field compensated for the tiled render ({', '.join(dof)})" if dof else ""), flush=True)
     if args_cli.frames_dir:
         os.makedirs(args_cli.frames_dir, exist_ok=True)
