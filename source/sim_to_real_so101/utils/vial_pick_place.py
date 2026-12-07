@@ -49,6 +49,12 @@ JAW_CLOSED = -0.17
 # (wrist-roll housing and jaw body). Used to keep the gripper above the rack while inserting.
 GRIPPER_UNDERSIDE_Y = -0.028
 
+# Regrasp spots: vial centre distance from the base's yaw axis (m) and bearing from +x (rad), and the minimum
+# distance from a candidate's axis to the other vials' axes and to the rack's footprint.
+REGRASP_RADII = (0.09, 0.11, 0.13, 0.15, 0.17, 0.19, 0.21)
+REGRASP_BEARINGS = tuple(i * 0.1 for i in range(-14, 15))
+REGRASP_CLEARANCE = 0.05
+
 
 class TransferTimeout(Exception):
     """Raised into the motion generator when one pick-and-place attempt runs past its time budget."""
@@ -215,6 +221,7 @@ class VialPickPlaceController:
         # ("discard", vial, reason) when it is given up on after an attempt. Retries stay in the episode.
         self.events: list[tuple] = []
         self.bad_slots: dict[str, set] = {}
+        self._deferred: set[str] = set()  # vials that found no regrasp spot; retried after another vial is placed
         self._fail_kind: str | None = None
         self._retry: str | None = None
         self._in_attempt = False
@@ -425,8 +432,9 @@ class VialPickPlaceController:
             if self._choose_slot() is None:
                 self._log("rack is full")
                 break
-            # retry a failed vial straight away (its recorded episode stays open), else pick the next one
-            name = self._retry if self._retry in todo else self._choose_vial(todo)
+            # retry a failed vial straight away (its recorded episode stays open), else pick the next one,
+            # leaving vials that found no regrasp spot until another vial has been moved off the table
+            name = self._retry if self._retry in todo else self._choose_vial([n for n in todo if n not in self._deferred] or todo)
             self._retry = None
             state = self._vial_state(name)
             if state != "lying":
@@ -457,14 +465,25 @@ class VialPickPlaceController:
             if ok or self._in_rack(name):
                 self.placed.append(name)
                 self.events.append(("success", name))
+                self._deferred.clear()  # the table has changed, spots may be free now
                 continue
             self.reserved_slots.discard(slot)
             if self._fail_kind == "bad_slot":
                 self.bad_slots.setdefault(name, set()).add(slot)
-            yield from self._recover()
-            if self._fail_kind == "out_of_reach":
-                self._skip(name, "out of reach")
-                self.events.append(("discard", name, "out of reach"))
+            if self._fail_kind == "no_regrasp_spot" and name not in self._deferred and any(n != name for n in todo):
+                # nothing has moved yet (checked before the pick): try the other vials first, then this one again
+                # in a new episode (its episode so far is dropped, so it doesn't contain the other vials' moves)
+                self._deferred.add(name)
+                self.attempts.pop(name)
+                self.events.append(("discard", name, "postponed: no free regrasp spot until another vial is moved"))
+                self._log(f"{name}: no free regrasp spot, trying the other vials first")
+                continue
+            if self._fail_kind != "no_regrasp_spot":  # that one fails before the arm moves
+                yield from self._recover()
+            if self._fail_kind in ("out_of_reach", "no_regrasp_spot"):  # a retry would fail the same way
+                reason = "out of reach" if self._fail_kind == "out_of_reach" else "no free regrasp spot"
+                self._skip(name, reason)
+                self.events.append(("discard", name, reason))
             elif self.attempts[name] >= self.cfg.max_attempts:
                 self._skip(name, f"still not placed after {self.attempts[name]} attempts")
                 self.events.append(("discard", name, f"not placed after {self.attempts[name]} attempts"))
@@ -592,14 +611,20 @@ class VialPickPlaceController:
                     continue
                 score = -self._neighbour_side(name, x_g)
                 if best is None or score < best[0] - 1e-3:
-                    best = (score, tilt_deg, sign, q_h)
+                    best = (score, tilt_deg, sign, q_h, q_g)
             if best is not None:
                 break
         if best is None:
             self._log(f"{name}: no tilted grasp found")
             self._fail_kind = "out_of_reach"
             return False
-        _, tilt_deg, sign, q_h = best
+        _, tilt_deg, sign, q_h, q_g = best
+        # make sure there is somewhere to set it down before picking it up (vial in the hand as planned)
+        H = torch.linalg.inv(self.kin.gripper_pose(q_g[None], self._base_T())[0]) @ self._vial_T(name)
+        if self._choose_spot(name, H[:3, :3] @ torch.tensor([0, 0, VIAL_CENTRE_Z], dtype=D) + H[:3, 3], H[:3, 2]) is None:
+            self._log(f"{name}: no free regrasp spot")
+            self._fail_kind = "no_regrasp_spot"
+            return False
         self._log(f"{name}: tilted grasp at {tilt_deg:.0f} deg")
         yield from self._move_joints(self.q_cmd, 0.3, jaw_goal=JAW_OPEN)
         yield from self._move_joints(q_h, 1.5)
@@ -624,8 +649,8 @@ class VialPickPlaceController:
         centre_g = H[:3, :3] @ torch.tensor([0, 0, VIAL_CENTRE_Z], dtype=D) + H[:3, 3]
         axis_g = H[:3, 2]
         spot = self._choose_spot(name, centre_g, axis_g)
-        if spot is None:
-            self._log(f"{name}: no free regrasp spot")
+        if spot is None:  # the spot found for the planned grasp isn't reachable with the actual one
+            self._log(f"{name}: no free regrasp spot for the grasp it got")
             return False
         spot_xy, rad = spot
         down_z = 0.0505 + 0.003
@@ -651,42 +676,65 @@ class VialPickPlaceController:
         self._log(f"{name}: set down for regrasp at ({spot_xy[0]:.3f}, {spot_xy[1]:.3f}), axis z={float(v[2]):+.2f}")
         return abs(float(v[2])) < 0.3
 
-    def _choose_spot(self, name, centre_g, axis_g):
+    def _table_bounds(self):
+        """Table area (env frame, x and y ranges) of the task's layout sampler, or the default one."""
+        term = getattr(self.env.cfg.events, "reset_vials_setup", None)
+        params = getattr(term, "params", None) or {}
+        return params.get("table_x_range", (0.06, 0.34)), params.get("table_y_range", (-0.22, 0.22))
+
+    def _choose_spot(self, name, centre_g, axis_g, max_ik_checks=24):
+        """Where to set a vial down for the regrasp: lying radially (cap outwards) on a polar grid around the
+        base's yaw axis. Candidates must stay on the task's table area (see ``_table_bounds``) and keep
+        REGRASP_CLEARANCE from the other vials and the rack. Most clearance (capped) first, then the shortest carry; the first whose put-down and straight-down
+        regrasp are both reachable wins. Returns ((x, y) world, radial unit vector) or None."""
         ya = self._yaw_axis()
         R = self._rack_T()
-        others = [n for n in self.vial_names if n != name]
-        candidates = []
         origin = self._t(self.env.scene.env_origins)[self.env_id].to(D).cpu()
-        for x in (0.08, 0.10, 0.12, 0.14):
-            for y in (-0.13, -0.10, -0.07, -0.04, -0.01, 0.02, 0.05):
-                x_w, y_w = float(origin[0]) + x, float(origin[1]) + y  # candidate grid is in env coordinates
-                c = torch.tensor([x_w, y_w, 0.0505], dtype=D)
-                rad = _unit(torch.tensor([x_w - ya[0], y_w - ya[1], 0.0], dtype=D))
-                pts = torch.stack([c + rad * t for t in torch.linspace(-0.06, 0.06, 9, dtype=D)])
-                clear = 1.0
-                for o in others:
-                    V = self._vial_T(o)
-                    opts = torch.stack([V[:3, 3] + V[:3, 2] * t for t in torch.linspace(VIAL_BOTTOM_Z, 0.0995, 9, dtype=D)])
-                    clear = min(clear, float(torch.cdist(pts[:, :2], opts[:, :2]).min()))
-                loc = (R[:3, :3].T @ (pts - R[:3, 3]).T).T
-                dq = (loc[:, :2] - RACK_SIZE / 2).abs() - RACK_SIZE / 2
-                clear = min(clear, float(dq.clamp_min(0).norm(dim=1).min()))
-                if clear >= 0.05:
-                    candidates.append((min(clear, 0.08), -float(c[:2].norm()), c, rad))
-        # most clearance first (capped, then closest to the robot); take the first reachable one
-        candidates.sort(key=lambda e: (e[0], e[1]), reverse=True)
-        for _, _, c, rad in candidates:
+        (x_lo, x_hi), (y_lo, y_hi) = self._table_bounds()
+        # candidate centres and their radial directions, (M, 2)
+        r, b = torch.meshgrid(torch.tensor(REGRASP_RADII, dtype=D), torch.tensor(REGRASP_BEARINGS, dtype=D), indexing="ij")
+        r, b = r.flatten(), b.flatten()
+        rad = torch.stack([torch.cos(b), torch.sin(b)], 1)
+        centres = ya[:2] + rad * r[:, None]
+        ts = torch.linspace(-0.06, 0.06, 9, dtype=D)
+        pts = centres[:, None] + rad[:, None] * ts[None, :, None]  # (M, 9, 2) points along each vial's axis
+        # on the table: the whole vial inside the far edge and the sides, its centre in front of the near edge
+        # (the inner end may reach towards the base, as the vials in the fixed layout's regrasp patch did)
+        loc = pts - origin[:2]
+        ok = ((loc[..., 0] <= x_hi - VIAL_BODY_RADIUS) & (loc[..., 1] >= y_lo + VIAL_BODY_RADIUS)
+              & (loc[..., 1] <= y_hi - VIAL_BODY_RADIUS)).all(1) & (centres[:, 0] - origin[0] >= x_lo)
+        # clearance to the rack's footprint
+        rl = torch.einsum("ij,mkj->mki", R[:2, :2].T, pts - R[:2, 3])
+        clear = ((rl - RACK_SIZE / 2).abs() - RACK_SIZE / 2).clamp_min(0).norm(dim=-1).min(1).values
+        # clearance to the other vials' axes
+        for o in self.vial_names:
+            if o == name:
+                continue
+            V = self._vial_T(o)
+            opts = torch.stack([V[:3, 3] + V[:3, 2] * t for t in torch.linspace(VIAL_BOTTOM_Z, 0.0995, 9, dtype=D)])
+            clear = torch.minimum(clear, torch.cdist(pts.reshape(-1, 2), opts[:, :2]).reshape(len(pts), -1).min(1).values)
+        ok &= clear >= REGRASP_CLEARANCE
+        if not bool(ok.any()):
+            return None
+        _, v_root = self._vial_axis(name)
+        carry = (centres - v_root[:2]).norm(dim=1)
+        idx = ok.nonzero().flatten().tolist()
+        idx.sort(key=lambda i: (-round(min(float(clear[i]), 0.07), 2), float(carry[i])))
+        for i in idx[:max_ik_checks]:
+            c = torch.tensor([float(centres[i, 0]), float(centres[i, 1]), 0.0505], dtype=D)
+            rd = torch.tensor([float(rad[i, 0]), float(rad[i, 1]), 0.0], dtype=D)
             # both the put-down and the straight-down regrasp must be reachable
-            _, ok1, _, _ = self._ik(centre_g, c + UP * 0.003, [AxisTarget(axis_g, rad, 0.3)])
+            _, ok1, _, _ = self._ik(centre_g, c + UP * 0.003, [AxisTarget(axis_g, rd, 0.3)])
             if not ok1:
                 continue
-            root = c - rad * VIAL_CENTRE_Z
-            x_g = _unit(torch.linalg.cross(rad, UP))
-            tgt = root + rad * self.cfg.grasp_s - x_g * self.cfg.fixed_finger_gap
-            down_axes = [AxisTarget(torch.tensor([0, 0, 1.0], dtype=D), UP, 0.3), AxisTarget(torch.tensor([0, 1.0, 0], dtype=D), rad, 0.3)]
+            root = c - rd * VIAL_CENTRE_Z
+            x_g = _unit(torch.linalg.cross(rd, UP))
+            tgt = root + rd * self.cfg.grasp_s - x_g * self.cfg.fixed_finger_gap
+            down_axes = [AxisTarget(torch.tensor([0, 0, 1.0], dtype=D), UP, 0.3),
+                         AxisTarget(torch.tensor([0, 1.0, 0], dtype=D), rd, 0.3)]
             _, ok2, _, _ = self._ik(self.kin.tcp_g, tgt, down_axes)
             if ok2:
-                return (float(c[0]), float(c[1])), rad
+                return (float(c[0]), float(c[1])), rd
         return None
 
     def _insert(self, name, slot):

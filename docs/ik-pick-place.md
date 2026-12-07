@@ -45,7 +45,12 @@ The insert itself is reachable everywhere in the rack's randomization range with
 
 1. **Pick.** If `IK(straight-down grasp)` converges for the vial (grasp points 62, 52 or 44 mm from the
    vial root towards the cap are tried in order), it picks directly. Otherwise it regrasps as above.
-   The regrasp spot is the reachable candidate with the most clearance from the other vials and the rack.
+   The regrasp spot comes from a polar grid around the base's yaw axis (vial centre 9–21 cm out, bearing
+   ±80° in 0.1 rad steps, the vial lying radially, cap outwards). A candidate must stay on the task's table area
+   and keep 5 cm between its axis and the other vials and the rack. Among those, the most clearance (capped at
+   7 cm) wins, then the shortest carry. The first one whose put-down and straight-down re-pick both have an IK
+   solution is used. The controller checks that a spot exists before it picks the vial up, using the planned
+   grasp, and searches again with the measured grasp once the vial is in the hand.
 2. **Rotate upright.** After lifting, the vial is turned upright where it is, away from the rack. Then it is
    carried over the target slot. Slots in the far row (from the base) are filled first, because the
    gripper body trails behind the vial and would hit vials already standing in the near row.
@@ -76,12 +81,16 @@ off half-way:
   an env resets only once the script has finished its scene, never mid-transfer. The `-Eval` tasks would
   otherwise time out after 7.5 s and end at the first placed vial. `--keep_terminations` keeps them (next to
   `scene_done`).
-- **Retries.** A failed attempt (missed grasp, failed insert, no free regrasp spot) is followed by a recovery:
+- **Retries.** A failed attempt (missed grasp, failed insert) is followed by a recovery:
   the arm opens, backs off upwards and goes home. The vial is then retried, up to `PickPlaceCfg.max_attempts`
   (3) attempts.
 - **Bad slots.** A slot the arm can't reach with that vial is excluded for it, and another slot is tried.
-- **Giving up.** A vial is given up on right away only when it can't be picked: no grasp reaches it ("out of
-  reach"), or it isn't lying on the table, for example knocked upright. The planner only picks lying vials.
+- **Postponing.** If a vial needs a regrasp and no spot is free (checked before it is picked up, so nothing
+  has moved), it is left until another vial has been placed, which may free a spot. Its episode so far is
+  dropped and a new one starts when it is tried again, so no episode contains another vial's moves.
+- **Giving up.** A vial is given up on right away only when a retry would fail the same way: no grasp reaches
+  it ("out of reach"), it still finds no regrasp spot when no other vial is left to move ("no free regrasp
+  spot"), or it isn't lying on the table, for example knocked upright. The planner only picks lying vials.
 - **Stall guard.** Each attempt is aborted, then recovered and retried, if it runs past `max_attempt_s`
   (120 s of sim time). A normal attempt, regrasp included, takes 25–30 s. This only stops a stuck attempt
   from hanging the episode.
@@ -262,15 +271,29 @@ Isaac Lab 3.0 container, headless, with cameras on:
 - When a vial was already standing in the rack at reset, the jaw sometimes brushed it while inserting into the
   neighbouring slot. That re-triggers the task's `[RACK]` message for it. The vial stays in its slot.
 
+### Regrasp spots with random layouts (2026-12-07)
+
+The first regrasp-spot search used a fixed patch in front of the robot (x 8–14 cm, y −13…5 cm), sized for the
+fixed layout. With random layouts the rack or a vial often covered it, and the vial then failed all 3 attempts
+the same way (3 of about 40 vials). The polar search (see "How a vial is moved") replaced it:
+
+- **Offline, 40 layouts of `-NoWalls-DR`** (seed 101), every vial that needs a regrasp, with the planned
+  grasp: the old patch found a spot for 38 of 46 with the other vials still on the table, the polar search
+  for 46 of 46. With the other vials already in the rack both found one for all 46. The search takes about
+  0.8 s of wall time (IK checks).
+- **Seed 101, 1 env, 2 scenes:** 6 of 6 placed. The same scene had lost a vial to "no free regrasp spot".
+- **Seed 7, 4 envs, 16 scenes, recording:** 44 of 45 vials placed and saved as 44 episodes. One vial found no
+  spot while another vial lay in the way; it was postponed and placed after that vial. The one skipped vial had
+  been knocked off its side (tilted, neither lying nor standing).
+
 ## Limits
 
 - **Privileged state.** The controller reads vial, rack and gripper poses from the sim. Moving it to the
   real robot would need a pose estimate for the vials and the rack.
 - **Up to about 4 envs pay off** on a laptop GPU; beyond that the per-env CPU IK limits throughput (see
   "Running several envs in parallel").
-- **No free regrasp spot.** The regrasp spots are searched on a fixed patch in front of the robot (x 8–14 cm,
-  y −13…5 cm), sized for the fixed layout. With random layouts the rack or another vial often covers it, and a
-  vial that needs a regrasp then fails all 3 attempts the same way (3 of about 40 vials in the runs above).
+- **Knocked-over vials.** A vial knocked off its side (by the arm or a neighbour) is given up on, because the
+  planner only picks lying vials (1 of 45 in the regrasp test below).
 - **Slow.** It takes roughly 25–30 s of sim time per vial with a regrasp, because the moves are deliberately
   slow. On the `*-Eval` tasks the script switches off their 7.5 s timeout (see "When an episode ends").
 - **Scripted, not human, motion.** Recorded episodes are slow and very regular (25–30 s per vial with a
