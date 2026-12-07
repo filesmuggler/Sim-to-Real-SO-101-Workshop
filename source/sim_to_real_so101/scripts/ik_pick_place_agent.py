@@ -33,8 +33,12 @@ parser.add_argument("--num_dataset_episodes", type=int, default=None,
 parser.add_argument("--num_envs", type=int, default=1,
                     help="Parallel copies of the scene. All of them reset together once every env has finished its vials.")
 parser.add_argument("--env_spacing", type=float, default=None, help="Distance between env origins in metres (task default: 4).")
+parser.add_argument("--close_view", action="store_true", default=False,
+                    help="With --num_envs > 1 and --viz kit, keep the task's close-up viewport camera (on the world origin) "
+                         "instead of an overview of the whole env grid.")
 parser.add_argument("--camera_hz", type=float, default=None,
-                    help="Render the cameras at this rate instead of every env step (60 Hz); e.g. 30 to match --record_fps.")
+                    help="Render at this rate instead of every env step (60 Hz), e.g. 30: only the frames the dataset keeps "
+                         "are rendered. Must equal --record_fps when recording. The controller uses sim state, not images.")
 parser.add_argument("--rgb_only", action="store_true", default=False,
                     help="Render only RGB (drop the depth and instance-segmentation outputs the dataset doesn't store).")
 parser.add_argument("--render_preset", choices=["task", "fast"], default="task",
@@ -105,6 +109,16 @@ def _configure(env_cfg):
         env_cfg.terminations = None
     if args_cli.env_spacing is not None:
         env_cfg.scene.env_spacing = args_cli.env_spacing
+    if env_cfg.scene.num_envs > 1 and not args_cli.close_view:
+        # the task's viewport camera is a close-up at the world origin, which is between the envs once there are
+        # several (they sit on a grid centred on the origin). Look at the whole grid instead: from behind the robots
+        # (-x) and from the right (+y), high enough to see over each room's back (+x) and left (-y) walls.
+        import math
+
+        cols = math.ceil(math.sqrt(env_cfg.scene.num_envs))
+        half = env_cfg.scene.env_spacing * (cols - 1) / 2
+        env_cfg.viewer.lookat = (0.3, 0.0, 0.0)
+        env_cfg.viewer.eye = (-(half + 2.0), half + 2.0, 1.2 * half + 1.5)
     cameras = [k for k in vars(env_cfg.scene) if k.startswith("camera_") and getattr(env_cfg.scene, k) is not None]
     for name in cameras:
         cam = getattr(env_cfg.scene, name)
@@ -115,10 +129,17 @@ def _configure(env_cfg):
                 cam.renderer_cfg, enable_translucency=False, enable_reflections=False, enable_global_illumination=False,
                 enable_ambient_occlusion=False, antialiasing_mode="DLSS", dlss_mode=0,
                 carb_settings={"rtx.reflections.enabled": False, "rtx.translucency.maxRefractionBounces": 1})
-        if args_cli.camera_hz:
-            cam.update_period = 1.0 / args_cli.camera_hz
         if args_cli.rgb_only:
             cam.data_types = ["rgb"]
+    if args_cli.camera_hz:
+        # Isaac Lab renders every sim.render_interval physics steps, whatever the cameras' update_period, so
+        # render less by raising the interval (a multiple of the decimation, i.e. every k-th env step)
+        step_dt = env_cfg.sim.dt * env_cfg.decimation
+        k = round(1.0 / (args_cli.camera_hz * step_dt))
+        if k < 1 or abs(k * step_dt * args_cli.camera_hz - 1.0) > 1e-3:
+            raise SystemExit(f"[ERROR]: --camera_hz must divide the env rate ({1 / step_dt:g} Hz)")
+        env_cfg.sim.render_interval = env_cfg.decimation * k
+        print(f"[INFO]: rendering every {k} env step(s) ({args_cli.camera_hz:g} Hz)", flush=True)
     if args_cli.rgb_only:
         visual = env_cfg.observations.visual
         for term in list(vars(visual)):
@@ -153,6 +174,10 @@ class VialEpisodeRecorder:
         self.writer.init_dataset()
         self.fps = fps
         self.stride = max(1, round(1.0 / (fps * u.step_dt)))
+        # with --camera_hz only every render_interval-th physics step renders: capture exactly those steps
+        self.render_every = u.cfg.sim.render_interval // u.cfg.decimation
+        if self.render_every > 1 and self.render_every != self.stride:
+            raise SystemExit(f"[ERROR]: --camera_hz must equal --record_fps ({fps}) when recording")
         self.max_frames = int(buffer_s * fps)
         n = u.num_envs
         self.active = [None] * n  # vial being recorded per env
@@ -207,10 +232,16 @@ class VialEpisodeRecorder:
                           flush=True)
                     self.active[i], self.frames[i] = None, None
 
-    def capture(self, obs, actions, step):
+    def capture(self, env, obs, actions, step):
         """Append this step's frame for every env that is recording (one GPU->CPU copy for all)."""
-        envs = [i for i, v in enumerate(self.active)
-                if v is not None and (step - self.first[i]) % self.stride == 0 and not self.overflow[i]]
+        u = env.unwrapped
+        if self.render_every > 1:
+            if u._sim_step_counter % u.cfg.sim.render_interval:
+                return  # no new image this step
+            envs = [i for i, v in enumerate(self.active) if v is not None and not self.overflow[i]]
+        else:
+            envs = [i for i, v in enumerate(self.active)
+                    if v is not None and (step - self.first[i]) % self.stride == 0 and not self.overflow[i]]
         if not envs:
             return
         idx = torch.tensor(envs, device=actions.device)
@@ -308,7 +339,7 @@ def main():
                 if recorder is not None:
                     for i, c in enumerate(ctrls):
                         recorder.handle(i, c.events, step)
-                    recorder.capture(obs, actions, step)
+                    recorder.capture(env, obs, actions, step)
             for c in ctrls:
                 c.events.clear()
             if args_cli.frames_dir and step % args_cli.frames_every == 0:
