@@ -87,6 +87,40 @@ off half-way:
 The summary line lists placed vials and each skipped vial with its reason, for example
 `skipped vial_2 (out of reach)`.
 
+## Recording demonstrations
+
+Pass `--repo_id`, `--repo_root` and `--task_name` to record a LeRobot dataset in the same format as teleop
+recording (`lerobot_agent.py`):
+
+```bash
+python -m sim_to_real_so101.scripts.ik_pick_place_agent --episodes 20 \
+    --repo_id <hub-user>/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
+```
+
+- **One dataset episode per vial.** A scene (env reset, `--episodes N` of them) gives up to three dataset
+  episodes. An episode starts when the vial's first attempt starts and is saved once the vial is in the rack.
+- **Retries stay in.** A failed attempt, the recovery and the next attempt all stay in that vial's episode. A
+  failed vial is retried straight away, so its episode is never interrupted by another vial.
+- **Given-up vials are discarded.** If a vial is given up on after an attempt (out of reach, out of attempts,
+  knocked over), its episode is discarded. The other vials' episodes from that scene are kept.
+- **Frames.** Frames are subsampled from the 60 Hz env to `--record_fps` (30). The action is the joint
+  target sent to the sim, including the sag compensation. The state is the measured joint position. Both are
+  converted to leader-arm units, as in the teleop datasets. Cameras are `ego` and `external_D455`.
+- **Buffer.** The recorder buffers up to `--record_buffer_s` (120 s) per episode on the GPU, about 1.6 MB per
+  frame for the two cameras (5.8 GB at 120 s). A longer episode is discarded rather than saved truncated.
+  Use 60 s if another sim shares the GPU: a vial with a regrasp takes about 25 s.
+- **Clean exit.** Episodes are written on a background thread. The script waits for it before exiting, so let
+  it print `[RECORD] N episode(s) written`.
+
+The log shows each episode as `[RECORD] episode started / saved / discarded <vial>: <reason>`.
+
+Verified on 2026-12-07 (NoWalls-DR):
+- **Two scenes:** 5 episodes saved. Loading them back gave 2,883 frames at 30 fps, both cameras decoding, and
+  actions within −100…100 that track the state to about 2 units.
+- **Forced failure** (`--max_attempt_s 8 --max_attempts 2`): every vial was retried, then discarded, and
+  0 episodes were written. If that leaves a new dataset folder empty, delete it before recording into it
+  again (see [recording-and-upload.md](recording-and-upload.md)).
+
 ## Self-collision (camera mount vs the arm)
 
 The robot is simulated with self-collisions off (`enabled_self_collisions=False`), so PhysX lets the gripper and its
@@ -138,5 +172,6 @@ Isaac Lab 3.0 container, headless, with cameras on:
 - **One env.** `num_envs = 1`, like the teleop scripts.
 - **Slow.** It takes roughly 25–30 s of sim time per vial with a regrasp, because the moves are deliberately
   slow. On the `*-Eval` tasks the script switches off their 7.5 s timeout (see "When an episode ends").
-- **No dataset recording yet.** The actions are sim joint radians. `LeRobotSO101Interface.get_raw_actions_from_radians`
-  converts them to the leader-arm units the recorder stores, so hooking up `LeRobotRecorder` is the next step.
+- **Scripted, not human, motion.** Recorded episodes are slow and very regular (25–30 s per vial with a
+  regrasp, against 7.5 s for an `-Eval` episode). They're good for checking that a policy can learn the task,
+  but they aren't a substitute for teleop data.

@@ -207,8 +207,13 @@ class VialPickPlaceController:
         self.failed: list[str] = []  # vials given up on; the reason is in self.skipped
         self.skipped: dict[str, str] = {}
         self.attempts: dict[str, int] = {}
+        # Per-vial episode boundaries for dataset recording, consumed by the caller after each step:
+        # ("start", vial) when a vial's first attempt begins, ("success", vial) once it is placed,
+        # ("discard", vial, reason) when it is given up on after an attempt. Retries stay in the episode.
+        self.events: list[tuple] = []
         self.bad_slots: dict[str, set] = {}
         self._fail_kind: str | None = None
+        self._retry: str | None = None
         self._in_attempt = False
         self._attempt_steps = 0
         self.done = False
@@ -417,16 +422,24 @@ class VialPickPlaceController:
             if self._choose_slot() is None:
                 self._log("rack is full")
                 break
-            name = self._choose_vial(todo)
+            # retry a failed vial straight away (its recorded episode stays open), else pick the next one
+            name = self._retry if self._retry in todo else self._choose_vial(todo)
+            self._retry = None
             state = self._vial_state(name)
             if state != "lying":
                 self._skip(name, f"not lying on the table ({state}), the planner only picks lying vials")
+                if self.attempts.get(name):
+                    self.events.append(("discard", name, f"not lying on the table ({state})"))
                 continue
             slot = self._choose_slot(exclude=self.bad_slots.get(name, set()))
             if slot is None:
                 self._skip(name, "no free slot reachable with this vial")
+                if self.attempts.get(name):
+                    self.events.append(("discard", name, "no free slot reachable"))
                 continue
             self.attempts[name] = self.attempts.get(name, 0) + 1
+            if self.attempts[name] == 1:
+                self.events.append(("start", name))
             self._log(f"next: {name} -> slot {slot} (attempt {self.attempts[name]}/{self.cfg.max_attempts})")
             self._fail_kind = None
             self._attempt_steps, self._in_attempt = 0, True
@@ -440,6 +453,7 @@ class VialPickPlaceController:
                 self._in_attempt = False
             if ok or self._in_rack(name):
                 self.placed.append(name)
+                self.events.append(("success", name))
                 continue
             self.reserved_slots.discard(slot)
             if self._fail_kind == "bad_slot":
@@ -447,10 +461,13 @@ class VialPickPlaceController:
             yield from self._recover()
             if self._fail_kind == "out_of_reach":
                 self._skip(name, "out of reach")
+                self.events.append(("discard", name, "out of reach"))
             elif self.attempts[name] >= self.cfg.max_attempts:
                 self._skip(name, f"still not placed after {self.attempts[name]} attempts")
+                self.events.append(("discard", name, f"not placed after {self.attempts[name]} attempts"))
             else:
                 self._log(f"{name}: attempt failed, retrying")
+                self._retry = name
         skipped = ", ".join(f"{n} ({r})" for n, r in self.skipped.items()) or "none"
         self._log(f"finished: placed={self.placed} skipped={skipped}, "
                   f"deepest tool-into-arm penetration (model) {self.max_self_penetration*1000:.1f} mm")

@@ -30,6 +30,12 @@ progress bar, then **`[INFO]: Episode N saved.`** Only then is the episode on di
 **Ctrl+C before that line kills the save** and the episode is lost. Buffers hold up to 2 minutes (3600 frames
 at 30 fps) per episode; frames beyond that are skipped.
 
+### Scripted demos (no leader arm)
+
+`ik_pick_place_agent.py` records the same dataset format without a leader arm: one episode per vial, with
+retries kept in and given-up vials discarded. See
+[ik-pick-place.md](ik-pick-place.md#recording-demonstrations).
+
 ## Lessons learned
 
 **Empty datasets (`total_episodes: 0`).**
