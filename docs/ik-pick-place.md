@@ -7,7 +7,7 @@ that a task is solvable, and as a starting point for generating demonstrations.
 ```bash
 # inside the sim container; add --viz kit for a window
 python -m sim_to_real_so101.scripts.ik_pick_place_agent --task Lerobot-So101-Teleop-Vials-To-Rack
-python -m sim_to_real_so101.scripts.ik_pick_place_agent --task Lerobot-So101-Teleop-Vials-To-Rack --episodes 5 --max_vials 1
+python -m sim_to_real_so101.scripts.ik_pick_place_agent --task Lerobot-So101-Teleop-Vials-To-Rack --scenes 5 --max_vials 1
 ```
 
 The controller logs each stage with `[PICKPLACE]`. The task's own success check prints
@@ -93,12 +93,19 @@ Pass `--repo_id`, `--repo_root` and `--task_name` to record a LeRobot dataset in
 recording (`lerobot_agent.py`):
 
 ```bash
-python -m sim_to_real_so101.scripts.ik_pick_place_agent --episodes 20 \
+python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 50 \
     --repo_id <hub-user>/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
 ```
 
-- **One dataset episode per vial.** A scene (env reset, `--episodes N` of them) gives up to three dataset
-  episodes. An episode starts when the vial's first attempt starts and is saved once the vial is in the rack.
+- **Scenes vs dataset episodes.** A *scene* is one env reset with a new layout; `--scenes M` runs M of them.
+  A *dataset episode* is one placed vial, so a scene gives up to three: two when the reset already put a vial
+  in a slot (about 1 scene in 3), and fewer if a vial is discarded.
+- **Stopping.** `--num_dataset_episodes N` keeps running scenes until N episodes are saved, then stops; each
+  saved episode prints `[k/N]`. With both flags set, whichever limit comes first ends the run. The old
+  `--episodes` flag still works as an alias for `--scenes`, with a warning, because it never counted dataset
+  episodes.
+- **One dataset episode per vial.** An episode starts when the vial's first attempt starts and is saved once
+  the vial is in the rack.
 - **Retries stay in.** A failed attempt, the recovery and the next attempt all stay in that vial's episode. A
   failed vial is retried straight away, so its episode is never interrupted by another vial.
 - **Given-up vials are discarded.** If a vial is given up on after an attempt (out of reach, out of attempts,
