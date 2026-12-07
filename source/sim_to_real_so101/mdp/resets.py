@@ -41,6 +41,11 @@ def _first_prim_path(asset) -> str:
     return sim_utils.find_matching_prims(asset.cfg.prim_path)[0].GetPath().pathString
 
 
+def _env_prim_path(path: str, env_id: int) -> str:
+    """Prim path of one env from an env-regex path ("/World/envs/env_.*/X" or "{ENV_REGEX_NS}/X")."""
+    return path.replace("{ENV_REGEX_NS}", f"/World/envs/env_{env_id}").replace("env_.*", f"env_{env_id}")
+
+
 def _resolve_env_ids(env, env_ids) -> torch.Tensor:
     """Isaac Lab 3.x passes slice(None) (or None) for "all envs"; turn it into an index tensor."""
     if env_ids is None or isinstance(env_ids, slice):
@@ -63,16 +68,17 @@ def randomize_robot_color(env,
     env_ids: torch.Tensor | None,
     color_names: list[str] = list(ROBOT_COLORS.keys()),
 ):
-    """Randomly set robot color from predefined palette on each reset."""
-    # color_names = list(ROBOT_COLORS.keys())
-    idx = torch.randint(0, len(color_names), (1,), device="cpu").item()
-    selected_color = ROBOT_COLORS[color_names[idx]]
-    
+    """Randomly set robot color from predefined palette on each reset (independently per env)."""
+    env_ids = _resolve_env_ids(env, env_ids)
+    stage = get_current_stage()
+    robot = env.scene["robot"]
     with Sdf.ChangeBlock():
-        robot = env.scene["robot"]
-        material_prim_path = robot.cfg.prim_path + "/Looks/material_a_3d_printed/Shader"
-        material_prim = sim_utils.find_matching_prims(material_prim_path)[0]
-        material_prim.GetAttribute("inputs:diffuse_color_constant").Set(selected_color)
+        for env_id in env_ids.tolist():
+            idx = torch.randint(0, len(color_names), (1,), device="cpu").item()
+            path = _env_prim_path(robot.cfg.prim_path, env_id) + "/Looks/material_a_3d_printed/Shader"
+            prim = stage.GetPrimAtPath(path)
+            if prim.IsValid():
+                prim.GetAttribute("inputs:diffuse_color_constant").Set(ROBOT_COLORS[color_names[idx]])
 
 
 # Vial cap colors matching the printed caps. "blue" is the cap color authored in Vial_opaque.usda;
@@ -91,12 +97,16 @@ def randomize_vial_cap_color(
     color_names: list[str] = list(VIAL_CAP_COLORS.keys()),
     cap_shader_path: str = "/Looks/Vial_cap/Shader",
 ):
-    """On reset, give each vial's cap an independently chosen color from VIAL_CAP_COLORS."""
+    """On reset, give each vial's cap an independently chosen color from VIAL_CAP_COLORS (envs being reset only)."""
+    env_ids = _resolve_env_ids(env, env_ids)
+    stage = get_current_stage()
     with Sdf.ChangeBlock():
-        for vial_name in vials:
-            for shader in sim_utils.find_matching_prims(env.scene[vial_name].cfg.prim_path + cap_shader_path):
-                idx = torch.randint(0, len(color_names), (1,), device="cpu").item()
-                shader.GetAttribute("inputs:diffuse_color_constant").Set(Gf.Vec3f(*VIAL_CAP_COLORS[color_names[idx]]))
+        for env_id in env_ids.tolist():
+            for vial_name in vials:
+                shader = stage.GetPrimAtPath(_env_prim_path(env.scene[vial_name].cfg.prim_path, env_id) + cap_shader_path)
+                if shader.IsValid():
+                    idx = torch.randint(0, len(color_names), (1,), device="cpu").item()
+                    shader.GetAttribute("inputs:diffuse_color_constant").Set(Gf.Vec3f(*VIAL_CAP_COLORS[color_names[idx]]))
 
 
 def randomize_mat_rotation(
@@ -112,8 +122,7 @@ def randomize_mat_rotation(
     """
     env_ids = _resolve_env_ids(env, env_ids)
     asset = env.scene[asset_cfg.name]
-    asset_prim_path = _first_prim_path(asset)
-    
+
     # Sample random yaw for each environment
     yaw = math_utils.sample_uniform(
         yaw_range[0], yaw_range[1], (len(env_ids),), device=env.unwrapped.device
@@ -124,11 +133,11 @@ def randomize_mat_rotation(
     base_yaw = torch.full_like(yaw, math.pi / 2)  # 90° in radians
     
     orientations = math_utils.quat_from_euler_xyz(roll, pitch, base_yaw + yaw)
-    
-    asset_xform = XFormPrim(prim_paths_expr=asset_prim_path)
-    
+
     with Sdf.ChangeBlock():
-        asset_xform.set_local_poses(orientations=orientations)
+        for k, env_id in enumerate(env_ids.tolist()):
+            XFormPrim(prim_paths_expr=_env_prim_path(asset.cfg.prim_path, env_id)).set_local_poses(
+                orientations=orientations[k:k + 1])
 
 
 def randomize_camera_focal_length(
@@ -143,22 +152,18 @@ def randomize_camera_focal_length(
         focal_length_range: Range of focal lengths in mm (default 12-15mm).
             Lower = wider FOV, higher = narrower FOV.
     """
+    env_ids = _resolve_env_ids(env, env_ids)
     stage = get_current_stage()
     camera = env.scene[asset_cfg.name]
-    camera_prim_path = camera.cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_.*")
-    
-    focal_length = math_utils.sample_uniform(
-        focal_length_range[0], focal_length_range[1], (1,), device="cpu"
-    ).item()
-    
-    camera_prims = sim_utils.find_matching_prims(camera_prim_path)
-    
+
     with Sdf.ChangeBlock():
-        for prim in camera_prims:
+        for env_id in env_ids.tolist():
+            prim = stage.GetPrimAtPath(_env_prim_path(camera.cfg.prim_path, env_id))
             if prim.IsValid():
                 focal_attr = prim.GetAttribute("focalLength")
                 if focal_attr.IsValid():
-                    focal_attr.Set(focal_length)
+                    focal_attr.Set(math_utils.sample_uniform(
+                        focal_length_range[0], focal_length_range[1], (1,), device="cpu").item())
 
 
 # Cache for storing default poses read from USD
@@ -184,10 +189,11 @@ def randomize_camera_pose(
     if rot_range is None:
         rot_range = {}
     
+    env_ids = _resolve_env_ids(env, env_ids)
     stage = get_current_stage()
     prim_path = prim_path_pattern.replace("{ENV_REGEX_NS}", "/World/envs/env_.*")
     prims = sim_utils.find_matching_prims(prim_path)
-    
+
     if not prims:
         return
     
@@ -214,7 +220,15 @@ def randomize_camera_pose(
     
     base_pos = _default_poses_cache[prim_path_pattern]["pos"]
     base_quat = _default_poses_cache[prim_path_pattern]["quat"]
-    
+
+    for env_id in env_ids.tolist():
+        prim = stage.GetPrimAtPath(_env_prim_path(prim_path_pattern, env_id))
+        if prim.IsValid():
+            _set_random_camera_pose(prim, base_pos, base_quat, pos_range, rot_range)
+
+
+def _set_random_camera_pose(prim, base_pos, base_quat, pos_range, rot_range):
+    """Sample one pose offset and write it to the camera mount prim."""
     # Sample random offsets
     x = base_pos[0] + math_utils.sample_uniform(*pos_range.get("x", (0, 0)), (1,), device="cpu").item()
     y = base_pos[1] + math_utils.sample_uniform(*pos_range.get("y", (0, 0)), (1,), device="cpu").item()
@@ -234,17 +248,13 @@ def randomize_camera_pose(
     final_quat = math_utils.quat_mul(base_quat_tensor, delta_quat.unsqueeze(0))[0]
     
     with Sdf.ChangeBlock():
-        for prim in prims:
-            if prim.IsValid():
-                # Set translation
-                translate_attr = prim.GetAttribute("xformOp:translate")
-                if translate_attr.IsValid():
-                    translate_attr.Set(Gf.Vec3d(x, y, z))
-                # Set orientation
-                orient_attr = prim.GetAttribute("xformOp:orient")
-                if orient_attr.IsValid():
-                    # Gf.Quatd takes (real, i, j, k); final_quat is xyzw
-                    orient_attr.Set(Gf.Quatd(final_quat[3].item(), final_quat[0].item(), final_quat[1].item(), final_quat[2].item()))
+        translate_attr = prim.GetAttribute("xformOp:translate")
+        if translate_attr.IsValid():
+            translate_attr.Set(Gf.Vec3d(x, y, z))
+        orient_attr = prim.GetAttribute("xformOp:orient")
+        if orient_attr.IsValid():
+            # Gf.Quatd takes (real, i, j, k); final_quat is xyzw
+            orient_attr.Set(Gf.Quatd(final_quat[3].item(), final_quat[0].item(), final_quat[1].item(), final_quat[2].item()))
 
 
 def randomize_light_exposure(
@@ -254,16 +264,15 @@ def randomize_light_exposure(
     asset_cfg: SceneEntityCfg = None,
 ):
 
+    env_ids = _resolve_env_ids(env, env_ids)
     stage = get_current_stage()
     asset = env.scene[asset_cfg.name]
-    asset_prim_path = _first_prim_path(asset)
-
-    exposure = math_utils.sample_uniform(*exposure_range, (1,), device="cpu").item()
 
     with Sdf.ChangeBlock():
-        prim = stage.GetPrimAtPath(asset_prim_path)
-        if prim.IsValid():
-            prim.GetAttribute("inputs:exposure").Set(exposure)
+        for env_id in env_ids.tolist():
+            prim = stage.GetPrimAtPath(_env_prim_path(asset.cfg.prim_path, env_id))
+            if prim.IsValid():
+                prim.GetAttribute("inputs:exposure").Set(math_utils.sample_uniform(*exposure_range, (1,), device="cpu").item())
 
 
 def randomize_sky_light(
@@ -309,8 +318,9 @@ def randomize_sky_light(
         ),
     ]
     ranges = torch.tensor(range_list, device=env.unwrapped.device)
+    # the dome light is one global prim shared by every env: one sample (resetting any env changes it for all)
     rand_samples = math_utils.sample_uniform(
-        ranges[:, 0], ranges[:, 1], (len(env_ids), 3), device=env.unwrapped.device
+        ranges[:, 0], ranges[:, 1], (1, 3), device=env.unwrapped.device
     )
     orientations = math_utils.quat_from_euler_xyz(
         rand_samples[:, 0], rand_samples[:, 1], rand_samples[:, 2]

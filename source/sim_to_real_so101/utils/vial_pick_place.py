@@ -91,10 +91,11 @@ class VialPickPlaceController:
     :meth:`step` once per ``env.step`` to get the next action (shape ``(1, 6)``)."""
 
     def __init__(self, env, vials=("vial_1", "vial_2", "vial_3"), rack="rack_left", cfg: PickPlaceCfg | None = None,
-                 max_vials: int | None = None):
+                 max_vials: int | None = None, env_id: int = 0):
         import isaaclab.sim as sim_utils
 
         self.env = env.unwrapped
+        self.env_id = env_id  # which of the env's parallel environments this controller drives
         self.cfg = cfg or PickPlaceCfg()
         self.vial_names = list(vials)
         self.rack_name = rack
@@ -107,10 +108,11 @@ class VialPickPlaceController:
         self.gripper_idx = self.robot.body_names.index("gripper")
         self.slots_local = self._read_slots(stage)
         cm = self.kin.collision
-        self._log("self-collision boxes (centre, size mm): tool " + ", ".join(
-            f"{(c*1000).numpy().round(0).tolist()} {(2*h*1000).numpy().round(0).tolist()}" for c, h in cm.tool_boxes)
-            + " | links " + ", ".join(f"#{i} {(2*h*1000).numpy().round(0).tolist()}" for i, c, h in cm.link_boxes))
-        self.q_home = self._safe_home(self._t(self.robot.data.default_joint_pos)[0, :5].to(D).cpu())
+        if self.env_id == 0:
+            self._log("self-collision boxes (centre, size mm): tool " + ", ".join(
+                f"{(c*1000).numpy().round(0).tolist()} {(2*h*1000).numpy().round(0).tolist()}" for c, h in cm.tool_boxes)
+                + " | links " + ", ".join(f"#{i} {(2*h*1000).numpy().round(0).tolist()}" for i, c, h in cm.link_boxes))
+        self.q_home = self._safe_home(self._t(self.robot.data.default_joint_pos)[self.env_id, :5].to(D).cpu())
         self.reset()
 
     def _safe_home(self, q_default):
@@ -157,19 +159,19 @@ class VialPickPlaceController:
         return torch.tensor([s[1] for s in slots], dtype=D)
 
     def _q(self) -> torch.Tensor:
-        return self._t(self.robot.data.joint_pos)[0, :5].to(D).cpu()
+        return self._t(self.robot.data.joint_pos)[self.env_id, :5].to(D).cpu()
 
     def _base_T(self) -> torch.Tensor:
-        return _T(self._t(self.robot.data.root_pose_w)[0].cpu())[None]
+        return _T(self._t(self.robot.data.root_pose_w)[self.env_id].cpu())[None]
 
     def _gripper_T(self) -> torch.Tensor:
-        return _T(self._t(self.robot.data.body_pose_w)[0, self.gripper_idx].cpu())
+        return _T(self._t(self.robot.data.body_pose_w)[self.env_id, self.gripper_idx].cpu())
 
     def _vial_T(self, name) -> torch.Tensor:
-        return _T(self._t(self.env.scene[name].data.root_pose_w)[0].cpu())
+        return _T(self._t(self.env.scene[name].data.root_pose_w)[self.env_id].cpu())
 
     def _rack_T(self) -> torch.Tensor:
-        return _T(self._t(self.env.scene[self.rack_name].data.root_pose_w)[0].cpu())
+        return _T(self._t(self.env.scene[self.rack_name].data.root_pose_w)[self.env_id].cpu())
 
     def _slots_w(self) -> torch.Tensor:
         R = self._rack_T()
@@ -195,7 +197,8 @@ class VialPickPlaceController:
     def _log(self, msg):
         self._last_log = msg
         if self.cfg.verbose:
-            print(f"[PICKPLACE] {msg}", flush=True)
+            tag = f" env{self.env_id}" if self.env.num_envs > 1 else ""
+            print(f"[PICKPLACE{tag}] {msg}", flush=True)
 
     # ------------------------------------------------------------------ public API
     def reset(self):
@@ -653,10 +656,12 @@ class VialPickPlaceController:
         R = self._rack_T()
         others = [n for n in self.vial_names if n != name]
         candidates = []
+        origin = self._t(self.env.scene.env_origins)[self.env_id].to(D).cpu()
         for x in (0.08, 0.10, 0.12, 0.14):
             for y in (-0.13, -0.10, -0.07, -0.04, -0.01, 0.02, 0.05):
-                c = torch.tensor([x, y, 0.0505], dtype=D)
-                rad = _unit(torch.tensor([x - ya[0], y - ya[1], 0.0], dtype=D))
+                x_w, y_w = float(origin[0]) + x, float(origin[1]) + y  # candidate grid is in env coordinates
+                c = torch.tensor([x_w, y_w, 0.0505], dtype=D)
+                rad = _unit(torch.tensor([x_w - ya[0], y_w - ya[1], 0.0], dtype=D))
                 pts = torch.stack([c + rad * t for t in torch.linspace(-0.06, 0.06, 9, dtype=D)])
                 clear = 1.0
                 for o in others:
