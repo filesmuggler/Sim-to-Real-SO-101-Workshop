@@ -146,11 +146,12 @@ controller, and, when recording, its own episodes. All of them go into the same 
 
 ```bash
 python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_envs 4 --viz kit          # watch 4 envs
-OMP_NUM_THREADS=4 python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_envs 4 --num_dataset_episodes 200 \
+python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_envs 4 --num_dataset_episodes 200 \
     --repo_id <hub-user>/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
 ```
 
-- **Set `OMP_NUM_THREADS=4`.** It makes 4 envs about 30% faster (see "Throughput").
+- **PyTorch is capped at 4 CPU threads** (`--torch_threads`, 0 for PyTorch's default of one per core). That
+  makes 1 env 17%, 4 envs 30% and 8 envs 38% faster (see "Throughput").
 - **Each env resets on its own.** As soon as an env's vials are all placed or given up on, that env alone gets a
   new scene; the others keep going. `--scenes M` counts scenes over all envs. The default is one per env.
   Internally the agent adds a `scene_done` termination term that it sets itself, so Isaac Lab resets just
@@ -196,7 +197,8 @@ Per-env resets, verified on 2026-12-07 (NoWalls-DR, 4 envs, recording):
 ### Throughput
 
 RTX 4090 Laptop GPU (16 GB), i9-13980HX (32 threads), `-NoWalls-DR`, seed 7, per-env resets, no recording
-(2026-12-07). Each run lasted 10 minutes; the numbers are averaged over the periodic report lines from minute 2
+(2026-12-07). All but the last two rows were run before `--torch_threads` existed: rows without
+`OMP_NUM_THREADS` used PyTorch's default of 32 threads. Each run lasted 10 minutes; the numbers are averaged over the periodic report lines from minute 2
 to minute 9 (about 7 minutes of steady state).
 
 | Envs | Options | Steps/s | Env-steps/s | Vials in 7 min | Peak GPU memory | GPU load |
@@ -211,13 +213,16 @@ to minute 9 (about 7 minutes of steady state).
 | 8 | `--camera_hz 30 --rgb_only --render_preset fast` | 7.7 | 61 | 18 | 6.4 GB | 38% |
 | **4** | **`OMP_NUM_THREADS=4`** | **14.0** | **56** | **17** | 6.0 GB | 56% |
 | **8** | **`OMP_NUM_THREADS=4`** (1 or 2: the same) | **9.1** | **73** | **22** | 7.3 GB | 56% |
+| **1** | **`--torch_threads 4` (the default now)** | **24.2** | **24** | **6** | 7.2 GB | 50% |
+| **8** | **`--torch_threads 4` (the default now)** | **9.1** | **73** | **22** | 7.3 GB | 56% |
 
 Steps/s is the sim loop rate; every env advances one step per loop, so env-steps/s is the total work done. A
 vial takes 1,000–1,500 env-steps, so the vial counts are small and noisy; compare env-steps/s.
 
 - **Cap PyTorch's CPU threads.** Each controller runs its IK as small PyTorch ops on the CPU, one env after
-  another, and by default PyTorch spreads each tiny op over all 32 threads. With `OMP_NUM_THREADS=4` set before
-  launching, 4 envs ran 30% faster and 8 envs 38% faster. 1, 2 and 4 threads gave the same result at 8 envs.
+  another, and by default PyTorch spreads each tiny op over all 32 threads. Capped at 4 threads, 1 env ran 17%,
+  4 envs 30% and 8 envs 38% faster; 1, 2 and 4 threads gave the same result at 8 envs. The agent now sets 4 by
+  default (`--torch_threads`); `torch.set_num_threads` in the script gives the same speed as `OMP_NUM_THREADS`.
 - **The CPU IK is the limit, not rendering.** The GPU stayed below 60% load in every run. Rendering half as
   often (`--camera_hz 30`) made no difference. The fast render preset gained 11–17%, but its images look
   different, so don't mix it into a dataset recorded without it.
@@ -302,7 +307,7 @@ the same way (3 of about 40 vials). The polar search (see "How a vial is moved")
 
 - **Privileged state.** The controller reads vial, rack and gripper poses from the sim. Moving it to the
   real robot would need a pose estimate for the vials and the rack.
-- **The CPU IK limits throughput.** 8 envs do about 3.5x the work of 1 env (with `OMP_NUM_THREADS=4`); more
+- **The CPU IK limits throughput.** 8 envs do about 3x the work of 1 env (both with 4 PyTorch threads); more
   envs need the IK batched on the GPU (see "Throughput").
 - **Knocked-over vials.** A vial knocked off its side (by the arm or a neighbour) is given up on, because the
   planner only picks lying vials (1 of 45 in the regrasp test above).

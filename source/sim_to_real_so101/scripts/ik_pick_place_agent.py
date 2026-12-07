@@ -53,6 +53,9 @@ parser.add_argument("--seed", type=int, default=101, help="Environment seed.")
 parser.add_argument("--max_attempts", type=int, default=3, help="Pick-and-place attempts per vial before it is given up on.")
 parser.add_argument("--max_attempt_s", type=float, default=120.0, help="Sim seconds per attempt before it is aborted.")
 parser.add_argument("--frames_dir", type=str, default=None, help="Save env 0's external-camera PNGs here (debugging).")
+parser.add_argument("--torch_threads", type=int, default=4,
+                    help="PyTorch CPU threads (0: PyTorch's default, one per core). The controllers' IK is many tiny CPU ops, "
+                         "which run slower spread over all cores: 4 made 4 envs 30%% and 8 envs 38%% faster on a 32-thread CPU.")
 parser.add_argument("--report_s", type=float, default=60.0, help="Print a throughput line every this many wall seconds.")
 parser.add_argument("--frames_every", type=int, default=15, help="Save every N-th frame.")
 parser.add_argument("--repo_id", type=str, default=None, help="Dataset repo id (recording needs repo_id, repo_root and task_name).")
@@ -87,6 +90,11 @@ import sim_to_real_so101.tasks  # noqa: F401
 from sim_to_real_so101.utils.multi_env_render import (compensate_tiled_dof, partition_env_lights,
                                                        uninstance_env_visuals)
 from sim_to_real_so101.utils.vial_pick_place import PickPlaceCfg, VialPickPlaceController
+
+
+if args_cli.torch_threads > 0:
+    torch.set_num_threads(args_cli.torch_threads)
+print(f"[INFO]: PyTorch CPU threads: {torch.get_num_threads()}", flush=True)
 
 
 def _t(x):
