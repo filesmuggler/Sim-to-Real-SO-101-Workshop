@@ -12,7 +12,13 @@ NoWalls task with randomization off (env 0's images, 1 env vs 4 envs):
   ``f_stop`` 100) gets blurrier as N grows (2 or 4 envs: 2x, 9 envs: 3x). :func:`compensate_tiled_dof`
   multiplies ``fStop`` by the grid width, which brings the sharpness back to the single-env level.
 
-Call both after the env is created (``gym.make``); they edit the USD stage and are no-ops for one env.
+* **Instanced visuals share env 0's materials.** The robot USD marks each link's ``visuals`` prim instanceable,
+  so all envs share one copy of those meshes, and their material binding resolves through env 0
+  (env 1's meshes were bound to ``/World/envs/env_0/Robot/Looks/...``). The robot colour event set each env's
+  material correctly, but every env rendered env 0's colour. :func:`uninstance_env_visuals` turns instancing
+  off for the ``visuals`` prims (the ``collisions`` prims stay instanced), so each env uses its own material.
+
+Call them after the env is created (``gym.make``); they edit the USD stage and are no-ops for one env.
 """
 
 from __future__ import annotations
@@ -69,3 +75,20 @@ def compensate_tiled_dof(env) -> list[str]:
                 if i == 0:
                     changed.append(f"{prim.GetName()} f/{f_stop:g} -> f/{f_stop * cols:g}")
     return changed
+
+
+def uninstance_env_visuals(env, name: str = "visuals") -> int:
+    """Turn off instancing for every instanced ``name`` prim under the env roots. Returns the count."""
+    import omni.usd
+    from pxr import Sdf, Usd
+
+    u = env.unwrapped
+    if u.num_envs <= 1:
+        return 0
+    stage = omni.usd.get_context().get_stage()
+    prims = [prim for _, root in _env_roots(stage, u.num_envs) for prim in Usd.PrimRange(root)
+             if prim.IsInstance() and prim.GetName() == name]
+    with Sdf.ChangeBlock():
+        for prim in prims:
+            prim.SetInstanceable(False)
+    return len(prims)

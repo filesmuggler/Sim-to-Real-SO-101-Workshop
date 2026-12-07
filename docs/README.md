@@ -9,6 +9,7 @@ Each page covers one area: what broke, why, and what fixed it.
 | [docker-and-environment.md](docker-and-environment.md) | Driver/Isaac Sim compatibility, the container's Python environment, dependency pins, and run flags |
 | [recording-and-upload.md](recording-and-upload.md) | Recording LeRobot datasets in sim (keys, empty-dataset traps) and uploading them to the Hugging Face Hub |
 | [domain-randomization.md](domain-randomization.md) | What each task randomizes on reset (poses, lights, cameras, robot and vial cap colors) and how to change it |
+| [ik-pick-place.md](ik-pick-place.md) | The scripted IK pick-and-place agent: how it moves a vial, recording demonstrations with it, and running many envs in parallel |
 
 ## Quick check after any change
 

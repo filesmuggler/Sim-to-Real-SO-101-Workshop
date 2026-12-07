@@ -18,7 +18,8 @@ The controller logs each stage with `[PICKPLACE]`. The task's own success check 
 |---|---|
 | [utils/so101_kinematics.py](../source/sim_to_real_so101/utils/so101_kinematics.py) | FK for the 5 arm joints, read from the robot USD's joint frames, and a batched Levenberg-Marquardt IK. Pure torch. |
 | [utils/vial_pick_place.py](../source/sim_to_real_so101/utils/vial_pick_place.py) | The pick-and-place state machine (`VialPickPlaceController`). Returns absolute joint targets for the task's action term. |
-| [scripts/ik_pick_place_agent.py](../source/sim_to_real_so101/scripts/ik_pick_place_agent.py) | Runs the controller on a task for N episodes. |
+| [scripts/ik_pick_place_agent.py](../source/sim_to_real_so101/scripts/ik_pick_place_agent.py) | Runs one controller per env for a number of scenes, and records the dataset. |
+| [utils/multi_env_render.py](../source/sim_to_real_so101/utils/multi_env_render.py) | Keeps each env's images the same as with one env (see "Running several envs in parallel"). |
 
 ## Why it can't just "grab and drop it in"
 
@@ -71,9 +72,10 @@ off half-way:
 
 - **No step limit.** `--max_steps` is off by default. Set it only as a hard cap; the script warns if an
   episode hits it.
-- **No env terminations.** The script switches off the task's termination terms, so the env never resets
-  mid-transfer. The `-Eval` tasks would otherwise time out after 7.5 s and end at the first placed vial.
-  `--keep_terminations` keeps them.
+- **No env terminations.** The script replaces the task's termination terms with its own `scene_done` term, so
+  an env resets only once the script has finished its scene, never mid-transfer. The `-Eval` tasks would
+  otherwise time out after 7.5 s and end at the first placed vial. `--keep_terminations` keeps them (next to
+  `scene_done`).
 - **Retries.** A failed attempt (missed grasp, failed insert, no free regrasp spot) is followed by a recovery:
   the arm opens, backs off upwards and goes home. The vial is then retried, up to `PickPlaceCfg.max_attempts`
   (3) attempts.
@@ -113,9 +115,9 @@ python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 5
 - **Frames.** Frames are subsampled from the 60 Hz env to `--record_fps` (30). The action is the joint
   target sent to the sim, including the sag compensation. The state is the measured joint position. Both are
   converted to leader-arm units, as in the teleop datasets. Cameras are `ego` and `external_D455`.
-- **Buffer.** The recorder buffers up to `--record_buffer_s` (120 s) per episode on the GPU, about 1.6 MB per
-  frame for the two cameras (5.8 GB at 120 s). A longer episode is discarded rather than saved truncated.
-  Use 60 s if another sim shares the GPU: a vial with a regrasp takes about 25 s.
+- **Buffer.** Each env buffers up to `--record_buffer_s` (120 s) of its current episode in CPU RAM, about 1.6 MB
+  per frame for the two cameras (5.8 GB at 120 s). A longer episode is discarded rather than saved truncated. A
+  vial with a regrasp takes about 25 s.
 - **Clean exit.** Episodes are written on a background thread. The script waits for it before exiting, so let
   it print `[RECORD] N episode(s) written`.
 
@@ -128,6 +130,94 @@ Verified on 2026-12-07 (NoWalls-DR):
   0 episodes were written. If that leaves a new dataset folder empty, delete it before recording into it
   again (see [recording-and-upload.md](recording-and-upload.md)).
 
+## Running several envs in parallel
+
+`--num_envs N` runs N copies of the scene on one GPU, each with its own layout and randomization, its own
+controller, and, when recording, its own episodes. All of them go into the same dataset:
+
+```bash
+python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_envs 4 --viz kit          # watch 4 envs
+python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_envs 4 --num_dataset_episodes 200 \
+    --repo_id <hub-user>/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
+```
+
+- **Each env resets on its own.** As soon as an env's vials are all placed or given up on, that env alone gets a
+  new scene; the others keep going. `--scenes M` counts scenes over all envs. The default is one per env.
+  Internally the agent adds a `scene_done` termination term that it sets itself, so Isaac Lab resets just
+  those envs inside `env.step()` and runs the task's reset events for them only.
+- **The log is per env.** Lines are tagged `env<i>`, for example `[PICKPLACE env2]`, `[RECORD env2]` and
+  `[INFO]: scene 7 (env2) done: ...`. Every `--report_s` (60 s) a line shows the run's steps/s, vials/h, saved
+  episodes and writer backlog.
+- **Viewer.** With `--viz kit` the viewport starts on an overview of the whole env grid, from behind the robots
+  and above, past each room's walls. `--close_view` keeps the task's close-up, which then points at the space
+  between envs. Select a robot and press `F` to frame it.
+- **Recording.** Each env buffers its current episode in CPU RAM (about 1.6 MB per frame for the two cameras,
+  roughly 1 GB for a 20 s episode). One background writer encodes the saved episodes, at about 30 frames/s.
+  `--num_dataset_episodes` counts episodes over all envs. When it's reached, the episodes still open in other
+  envs are discarded.
+
+### Keeping the images the same as with one env
+
+A recorded frame must not depend on how many envs run next to it, and each env must show its own
+randomization. With Isaac Lab's defaults neither held. The agent fixes four things when `num_envs > 1`
+([utils/multi_env_render.py](../source/sim_to_real_so101/utils/multi_env_render.py)):
+
+| Problem | Cause | Fix |
+|---|---|---|
+| Images brighter with more envs (external camera mean 150 → 175 at 4 envs) | Isaac Lab's scene partitioning stops a camera from seeing other envs' *geometry*, but not their *lights*: N copies of the room's sun (a DistantLight, infinite range) add up. | Tag every light under `/World/envs/env_i` with that env's partition token (`omni:scenePartition`). |
+| Wrist camera blurrier with more envs (sharpness 12.7 → 5 at 2–4 envs, 0.7 at 9) | The cameras render into one tiled image, `ceil(sqrt(N))` tiles wide, and RTX sizes the depth-of-field blur against the whole image. | Multiply the camera's `fStop` by the grid width (f/100 → f/200 at 2–4 envs, f/300 at 5–9). |
+| Sky changing mid-episode | The DR tasks' dome light is one global prim, so resetting any env re-randomizes the sky for all. | Move the dome under each env (`{ENV_REGEX_NS}/sky_light`); `randomize_sky_light` then samples per env. |
+| Every env's robot in env 0's colour | The robot USD makes each link's `visuals` prim instanceable. All envs share those meshes, and their material binding resolves through env 0 (`/World/envs/env_0/Robot/Looks/...`), although each env's material had its own colour. | Turn instancing off for the `visuals` prims (the `collisions` stay instanced, so physics is unchanged). |
+
+Verified on 2026-12-07 with randomization off (NoWalls task): env 0's images with 4 and 9 envs differ from the
+1-env images by 1–2 grey levels on average (render noise), down from 8 (wrist) and 25 (external) without the
+fixes. Brightness and sharpness match in every env. The overview in the viewer looked normally lit. With
+randomization on (NoWalls-DR), 4 envs rendered 4 different robot colours, caps and skies, matching the values
+on the stage.
+
+Per-env resets, verified on 2026-12-07 (NoWalls-DR, 4 envs, recording):
+- **`--scenes 8`:** every env started its next scene as soon as its own finished, and idle envs held still once
+  all 8 were started. 21 of 22 vials were placed and written as 21 episodes (13,553 frames). Spot-checked
+  episodes each stay in one scene from start to finish.
+- **`--num_dataset_episodes 8`:** stopped at exactly 8 episodes from all 4 envs; the 3 episodes still open were
+  discarded.
+- **One env (`--scenes 2`):** two scenes in a row as before, 17.3 steps/s.
+
+### Throughput
+
+RTX 4090 Laptop GPU (16 GB), i9-13980HX, NoWalls-DR, one scene per env, without recording (2026-12-07):
+
+| Envs | Steps/s | Env-steps/s | Vials/h | Peak GPU memory | GPU load |
+|---|---|---|---|---|---|
+| 1 | 20.9 | 21 | 54 | 5.4 GB | |
+| 2 | 16.5 | 33 | 99 | 5.6 GB | |
+| 4 | 11.3 | 45 | 95 | 6.0 GB | 61% |
+| 8 | (stopped early) | | 16 vials in the first 7 min | 7.4 GB | 14% |
+
+Vials/h is over one scene per env, with all envs resetting together (before per-env resets).
+
+- **GPU memory is not the limit.** Each env adds about 0.2 GB.
+- **Up to 4 envs, rendering is the limit.** There are two cameras per env on every env step.
+- **At 8 envs, the CPU is the limit.** Each controller runs its IK as small PyTorch ops on the CPU, one env
+  after another, and PyTorch spreads each tiny op over all 32 threads (the process sat at ~2,400% CPU with the
+  GPU at 14%).
+- **The writer slows the sim while it encodes.** It is a thread in the same process: the sim dropped from
+  10.9 to 6 steps/s during a long episode's encode.
+- **Before per-env resets,** all envs reset together, so finished envs idled until the slowest one was done. That
+  is why 4 envs gave no more vials/h than 2 (95 against 99), although they ran 36% more env-steps/s.
+
+Options that trade image fidelity or detail for speed:
+- **`--camera_hz 30`** renders only every other env step (`sim.render_interval`). The dataset is 30 fps anyway,
+  and the recorder captures exactly the rendered steps. The controller works from sim state, so it doesn't need
+  the images.
+- **`--rgb_only`** drops the depth and segmentation outputs, which the dataset doesn't store.
+- **`--render_preset fast`** turns off translucency, reflections, GI and AO and uses DLSS performance mode. The
+  images look different, so don't mix it into a dataset recorded without it.
+
+Next steps for many more envs (for example 100 on a 48 GB L40S): batch the IK of all envs into one GPU solve,
+cap PyTorch's CPU threads, move episode encoding to separate processes (or NVENC), and stream frames to the
+encoder instead of buffering whole episodes in RAM.
+
 ## Self-collision (camera mount vs the arm)
 
 The robot is simulated with self-collisions off (`enabled_self_collisions=False`), so PhysX lets the gripper and its
@@ -139,8 +229,8 @@ arm folds near the base, for example when setting a vial down for the regrasp. T
   - **Tool:** the gripper's colliders, and the camera mount's visuals (the camera itself has no collider).
   - **Arm:** the base, shoulder, upper arm and forearm colliders.
   - **Excluded:** the wrist link, because the mount is bolted next to it.
-- **In every IK solve.** Penetration between those boxes, inflated by a 5 mm margin, is an extra residual. Its
-  Jacobian is taken by finite differences. A solution only counts as reachable if it is collision-free, so regrasp
+- **In every IK solve.** Penetration between those boxes, inflated by a 5 mm margin, is an extra residual, with
+  an analytic Jacobian. Seeds that are clear of the margin skip it (a first solve without collision rows). A solution only counts as reachable if it is collision-free, so regrasp
   spots and grasps that would fold the camera into the arm are rejected.
 - **Along joint-space moves.** The straight path between two IK solutions is checked. If it would clip the arm,
   the move goes through a raised, folded-out posture. The log says
@@ -176,7 +266,11 @@ Isaac Lab 3.0 container, headless, with cameras on:
 
 - **Privileged state.** The controller reads vial, rack and gripper poses from the sim. Moving it to the
   real robot would need a pose estimate for the vials and the rack.
-- **One env.** `num_envs = 1`, like the teleop scripts.
+- **Up to about 4 envs pay off** on a laptop GPU; beyond that the per-env CPU IK limits throughput (see
+  "Running several envs in parallel").
+- **No free regrasp spot.** The regrasp spots are searched on a fixed patch in front of the robot (x 8–14 cm,
+  y −13…5 cm), sized for the fixed layout. With random layouts the rack or another vial often covers it, and a
+  vial that needs a regrasp then fails all 3 attempts the same way (3 of about 40 vials in the runs above).
 - **Slow.** It takes roughly 25–30 s of sim time per vial with a regrasp, because the moves are deliberately
   slow. On the `*-Eval` tasks the script switches off their 7.5 s timeout (see "When an episode ends").
 - **Scripted, not human, motion.** Recorded episodes are slow and very regular (25–30 s per vial with a

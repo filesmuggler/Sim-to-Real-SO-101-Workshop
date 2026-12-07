@@ -6,9 +6,9 @@ Runs on the Vials-To-Rack tasks with privileged sim state (no leader arm needed)
     python -m sim_to_real_so101.scripts.ik_pick_place_agent --task Lerobot-So101-Teleop-Vials-To-Rack --scenes 5
 
 Record a LeRobot dataset, one episode per vial (retries stay in the episode; a vial that is given up on
-is discarded). A scene (env reset) gives up to 3 dataset episodes per env; --num_dataset_episodes stops the
-run once that many are saved. --num_envs runs that many copies of the scene in parallel, each recording its
-own episodes into the same dataset:
+is discarded). A scene (env reset) gives up to 3 dataset episodes; --num_dataset_episodes stops the run once
+that many are saved. --num_envs runs that many copies of the scene in parallel, each recording its own
+episodes into the same dataset; every env resets on its own as soon as its scene is done:
 
     python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 50 --num_envs 4 \\
         --repo_id local/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
@@ -24,14 +24,14 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description="Scripted IK pick-and-place agent for the vials-to-rack tasks.")
 parser.add_argument("--task", type=str, default="Lerobot-So101-Teleop-Vials-To-Rack-NoWalls-DR", help="Name of the task.")
 parser.add_argument("--scenes", type=int, default=None,
-                    help="Number of scenes (env resets, each with a new layout in every env) to run. Default: 1, or as "
-                         "many as --num_dataset_episodes needs.")
+                    help="Number of scenes to run, over all envs (each env reset is a new scene with a new layout). "
+                         "Default: one per env, or as many as --num_dataset_episodes needs.")
 parser.add_argument("--episodes", type=int, default=None,
                     help="Deprecated alias for --scenes (it counts scenes, not dataset episodes).")
 parser.add_argument("--num_dataset_episodes", type=int, default=None,
                     help="Stop once this many dataset episodes (placed vials, over all envs) have been saved. Needs recording.")
 parser.add_argument("--num_envs", type=int, default=1,
-                    help="Parallel copies of the scene. All of them reset together once every env has finished its vials.")
+                    help="Parallel copies of the scene. Each env resets on its own as soon as its vials are done.")
 parser.add_argument("--env_spacing", type=float, default=None, help="Distance between env origins in metres (task default: 4).")
 parser.add_argument("--close_view", action="store_true", default=False,
                     help="With --num_envs > 1 and --viz kit, keep the task's close-up viewport camera (on the world origin) "
@@ -44,15 +44,16 @@ parser.add_argument("--rgb_only", action="store_true", default=False,
 parser.add_argument("--render_preset", choices=["task", "fast"], default="task",
                     help="'task' keeps the task's RTX settings; 'fast' turns off translucency, reflections, global illumination "
                          "and ambient occlusion and uses DLSS performance mode (cheaper, but the images look different).")
-parser.add_argument("--max_vials", type=int, default=None, help="Stop after placing this many vials per env (default: all).")
+parser.add_argument("--max_vials", type=int, default=None, help="End a scene after placing this many vials (default: all).")
 parser.add_argument("--max_steps", type=int, default=None,
-                    help="Hard step cap per scene (default: none; a scene ends when every vial is placed or skipped).")
+                    help="Hard step cap per scene (default: none; a scene ends when every vial is placed or given up on).")
 parser.add_argument("--keep_terminations", action="store_true", default=False,
                     help="Keep the task's termination terms (the -Eval tasks time out after 7.5 s and end at the first placed vial).")
 parser.add_argument("--seed", type=int, default=101, help="Environment seed.")
 parser.add_argument("--max_attempts", type=int, default=3, help="Pick-and-place attempts per vial before it is given up on.")
 parser.add_argument("--max_attempt_s", type=float, default=120.0, help="Sim seconds per attempt before it is aborted.")
 parser.add_argument("--frames_dir", type=str, default=None, help="Save env 0's external-camera PNGs here (debugging).")
+parser.add_argument("--report_s", type=float, default=60.0, help="Print a throughput line every this many wall seconds.")
 parser.add_argument("--frames_every", type=int, default=15, help="Save every N-th frame.")
 parser.add_argument("--repo_id", type=str, default=None, help="Dataset repo id (recording needs repo_id, repo_root and task_name).")
 parser.add_argument("--repo_root", type=str, default=None, help="Dataset folder (appended to if it exists).")
@@ -78,10 +79,13 @@ import numpy as np
 import torch
 
 import isaaclab_tasks  # noqa: F401
+from isaaclab.managers import TerminationTermCfg
+from isaaclab.utils import configclass
 from isaaclab_tasks.utils import parse_env_cfg
 
 import sim_to_real_so101.tasks  # noqa: F401
-from sim_to_real_so101.utils.multi_env_render import compensate_tiled_dof, partition_env_lights
+from sim_to_real_so101.utils.multi_env_render import (compensate_tiled_dof, partition_env_lights,
+                                                       uninstance_env_visuals)
 from sim_to_real_so101.utils.vial_pick_place import PickPlaceCfg, VialPickPlaceController
 
 
@@ -100,13 +104,36 @@ def _save_frame(obs, path):
     Image.fromarray(img[..., :3].to(torch.uint8).cpu().numpy()).save(path)
 
 
+def _scene_done(env):
+    """Termination term: the envs whose scene the agent has finished (set by the agent before env.step).
+
+    Resetting through a termination term lets Isaac Lab reset just those envs inside env.step(), with the
+    task's reset events (new layout, colours, lights, ...) applied to them only.
+    """
+    done = getattr(env, "_agent_scene_done", None)
+    return done if done is not None else torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+
+@configclass
+class _AgentTerminationsCfg:
+    scene_done = TerminationTermCfg(func=_scene_done, time_out=False)
+
+
 def _configure(env_cfg):
     """Apply the command-line overrides to the task config."""
     env_cfg.seed = args_cli.seed
-    if getattr(env_cfg, "terminations", None) is not None and not args_cli.keep_terminations:
-        # don't let the env reset in the middle of a pick-and-place (time out / first-success terminations)
-        print("[INFO]: disabling the task's termination terms (pass --keep_terminations to keep them)", flush=True)
-        env_cfg.terminations = None
+    if getattr(env_cfg, "terminations", None) is not None and args_cli.keep_terminations:
+        env_cfg.terminations.scene_done = TerminationTermCfg(func=_scene_done, time_out=False)
+    else:
+        if getattr(env_cfg, "terminations", None) is not None:
+            # don't let the env reset in the middle of a pick-and-place (time out / first-success terminations)
+            print("[INFO]: disabling the task's termination terms (pass --keep_terminations to keep them)", flush=True)
+        env_cfg.terminations = _AgentTerminationsCfg()
+    sky = getattr(env_cfg.scene, "sky_light", None)
+    if env_cfg.scene.num_envs > 1 and sky is not None and not sky.prim_path.startswith("{ENV_REGEX_NS}"):
+        # the task's dome light is one global prim: with envs resetting on their own, re-randomizing it would change
+        # the sky in every env, mid-episode. Give each env its own dome (partitioned per env like the other lights).
+        sky.prim_path = "{ENV_REGEX_NS}/" + sky.prim_path.rstrip("/").split("/")[-1]
     if args_cli.env_spacing is not None:
         env_cfg.scene.env_spacing = args_cli.env_spacing
     if env_cfg.scene.num_envs > 1 and not args_cli.close_view:
@@ -170,7 +197,7 @@ class VialEpisodeRecorder:
         self.cameras = cameras
         self.iface = LeRobotSO101Interface(device="cpu", port="", id="", cameras=cameras, fps=fps, kind="leader")
         self.writer = LeRobotRecorder(task_name=task_name, repo_id=repo_id, dataset_root=repo_root, fps=fps,
-                                      device="cpu", cameras=cameras)
+                                      device="cpu", cameras=cameras, show_progress=False)
         self.writer.init_dataset()
         self.fps = fps
         self.stride = max(1, round(1.0 / (fps * u.step_dt)))
@@ -265,10 +292,13 @@ class VialEpisodeRecorder:
     def target_reached(self):
         return self.target is not None and self.queued >= self.target
 
-    def abort_open_episodes(self):
-        for i, v in enumerate(self.active):
-            if v is not None:
-                self._drop(i, "the scene ended before the vial was placed")
+    def abort_open_episode(self, i, why="the scene ended before the vial was placed"):
+        if self.active[i] is not None:
+            self._drop(i, why)
+
+    def abort_open_episodes(self, why="the run stopped before the vial was placed"):
+        for i in range(len(self.active)):
+            self.abort_open_episode(i, why)
 
     def backlog(self):
         return self.writer.episode_queue.qsize()
@@ -306,9 +336,11 @@ def main():
     n_envs = u.num_envs
     if n_envs > 1:
         # keep each env's images the same as with one env (see utils/multi_env_render.py)
+        n_visuals = uninstance_env_visuals(env)
         n_lights = partition_env_lights(env)
         dof = compensate_tiled_dof(env)
-        print(f"[INFO]: {n_envs} envs: {n_lights} lights tagged with their env's render partition"
+        print(f"[INFO]: {n_envs} envs: {n_visuals} instanced visuals made per-env (own materials), "
+              f"{n_lights} lights tagged with their env's render partition"
               + (f", depth of field compensated for the tiled render ({', '.join(dof)})" if dof else ""), flush=True)
     if args_cli.frames_dir:
         os.makedirs(args_cli.frames_dir, exist_ok=True)
@@ -320,58 +352,108 @@ def main():
                                        args_cli.record_fps, args_cli.record_buffer_s, target=args_cli.num_dataset_episodes)
 
     pp_cfg = PickPlaceCfg(max_attempts=args_cli.max_attempts, max_attempt_s=args_cli.max_attempt_s)
-    total_placed, total_steps, n_batches, t_start = 0, 0, 0, time.time()
-    for batch in range(n_scenes):
-        # reset inside inference mode: the task's grasp/placement terms keep state tensors that were
-        # created during env.step() (inference mode) and are updated in place on reset
-        with torch.inference_mode():
-            obs, _ = env.reset()
-        ctrls = [VialPickPlaceController(env, max_vials=args_cli.max_vials, cfg=pp_cfg, env_id=i) for i in range(n_envs)]
-        print(f"[INFO]: scene {batch} ({n_envs} env(s))", flush=True)
-        step, t_batch = 0, time.time()
-        while simulation_app.is_running():
-            if args_cli.max_steps is not None and step >= args_cli.max_steps:
-                print(f"[WARNING]: scene {batch} hit --max_steps {args_cli.max_steps} before finishing", flush=True)
-                break
-            with torch.inference_mode():
-                actions = torch.cat([c.step() for c in ctrls], 0)
-                obs, _, terminated, truncated, _ = env.step(actions)
-                if recorder is not None:
-                    for i, c in enumerate(ctrls):
-                        recorder.handle(i, c.events, step)
-                    recorder.capture(env, obs, actions, step)
-            for c in ctrls:
-                c.events.clear()
-            if args_cli.frames_dir and step % args_cli.frames_every == 0:
-                _save_frame(obs, os.path.join(args_cli.frames_dir, f"b{batch:02d}_{step:05d}.png"))
-            if bool(terminated.any()) or bool(truncated.any()):
-                print(f"[INFO]: scene ended by the env at step {step} (terminated={bool(terminated.any())})", flush=True)
-                break
-            if all(c.done for c in ctrls):
-                break
-            if recorder is not None and recorder.target_reached:
-                print(f"[INFO]: {recorder.queued} dataset episodes saved (--num_dataset_episodes), stopping", flush=True)
-                break
-            step += 1
-        if recorder is not None:
-            recorder.abort_open_episodes()
-        placed = sum(len(c.placed) for c in ctrls)
-        total_placed += placed
-        total_steps += step
-        n_batches += 1
-        dt = time.time() - t_batch
-        for i, c in enumerate(ctrls):
-            skipped = ", ".join(f"{n} ({r})" for n, r in c.skipped.items()) or "none"
-            print(f"[INFO]: scene {batch} env{i}: placed {c.placed}, skipped {skipped}", flush=True)
-        print(f"[INFO]: scene {batch}: {placed} vials in {step} steps, {dt:.0f} s wall "
-              f"({step / max(dt, 1e-6):.1f} steps/s, {3600 * placed / max(dt, 1e-6):.0f} vials/h)"
-              + (f", writer backlog {recorder.backlog()}" if recorder else ""), flush=True)
-        if recorder is not None and recorder.target_reached:
-            break
+    if args_cli.scenes is None and args_cli.num_dataset_episodes is None:
+        n_scenes = n_envs
+    # reset inside inference mode: the task's grasp/placement terms keep state tensors that were
+    # created during env.step() (inference mode) and are updated in place on reset
+    with torch.inference_mode():
+        obs, _ = env.reset()
+    u._agent_scene_done = torch.zeros(n_envs, dtype=torch.bool, device=u.device)
+    ctrls = [VialPickPlaceController(env, max_vials=args_cli.max_vials, cfg=pp_cfg, env_id=i) for i in range(n_envs)]
+    robot = u.scene["robot"]
+    hold = _t(robot.data.default_joint_pos)[:, :6].clone()  # action of an env that has no scene to run
+    started = min(n_envs, n_scenes)
+    active = [i < started for i in range(n_envs)]  # env is running a scene
+    scene_of = list(range(n_envs))  # scene number each env is running
+    scene_step = [0] * n_envs
+    scene_t0 = [time.time()] * n_envs
+    if n_envs > 1:
+        for i in range(started):
+            print(f"[INFO]: scene {i} started in env{i}", flush=True)
+    n_done, total_placed, step, env_steps = 0, 0, 0, 0
+    t_start = t_report = time.time()
+    placed_at_report, steps_at_report = 0, 0
+    stop_reason = None
 
+    def finish_scene(i, how):
+        """Log env i's finished scene; give it a new one if more are wanted. Returns whether it gets one."""
+        nonlocal n_done, total_placed, started
+        c = ctrls[i]
+        n_done += 1
+        total_placed += len(c.placed)
+        skipped = ", ".join(f"{n} ({r})" for n, r in c.skipped.items()) or "none"
+        tag = f" (env{i})" if n_envs > 1 else ""
+        print(f"[INFO]: scene {scene_of[i]}{tag} {how}: placed {c.placed}, skipped {skipped}, {scene_step[i]} steps, "
+              f"{time.time() - scene_t0[i]:.0f} s wall", flush=True)
+        if started < n_scenes and not (recorder is not None and recorder.target_reached):
+            scene_of[i], started = started, started + 1
+            scene_step[i], scene_t0[i] = 0, time.time()
+            if n_envs > 1:
+                print(f"[INFO]: scene {scene_of[i]} started in env{i}", flush=True)
+            return True
+        active[i] = False
+        return False
+
+    while simulation_app.is_running() and any(active):
+        with torch.inference_mode():
+            actions = hold.clone()
+            for i, c in enumerate(ctrls):
+                if active[i]:
+                    actions[i] = c.step()[0]
+                    hold[i] = actions[i]
+                    scene_step[i] += 1
+                    if not c.done and args_cli.max_steps is not None and scene_step[i] >= args_cli.max_steps:
+                        print(f"[WARNING]: scene {scene_of[i]} hit --max_steps {args_cli.max_steps} before finishing", flush=True)
+                        c.done = True
+            # finished scenes: an env that gets a new scene is reset inside this env.step (termination term)
+            finished = [i for i, c in enumerate(ctrls) if active[i] and c.done]
+            renew = [i for i in finished if finish_scene(i, "done")]
+            u._agent_scene_done.zero_()
+            u._agent_scene_done[renew] = True
+            obs, _, terminated, truncated, _ = env.step(actions)
+            # the task's own terminations (--keep_terminations) can also reset an env, mid-scene
+            ended_by_env = [i for i in (terminated | truncated).nonzero().flatten().tolist()
+                            if i not in finished and active[i]]
+            if recorder is not None:
+                for i, c in enumerate(ctrls):
+                    recorder.handle(i, c.events, step)
+                for i in finished + ended_by_env:
+                    recorder.abort_open_episode(i)  # before capture: these envs' obs show the next scene
+                recorder.capture(env, obs, actions, step)
+        for c in ctrls:
+            c.events.clear()
+        renew += [i for i in ended_by_env if finish_scene(i, "ended by the env")]
+        for i in renew:
+            ctrls[i].reset()
+        for i in finished + ended_by_env:
+            if not active[i]:
+                hold[i] = _t(robot.data.joint_pos)[i, :6]
+        env_steps += len([i for i in range(n_envs) if active[i] or i in finished])
+        if args_cli.frames_dir and step % args_cli.frames_every == 0:
+            _save_frame(obs, os.path.join(args_cli.frames_dir, f"s{scene_of[0]:03d}_{step:06d}.png"))
+        if recorder is not None and recorder.target_reached:
+            stop_reason = f"{recorder.queued} dataset episodes saved (--num_dataset_episodes)"
+            break
+        step += 1
+        if time.time() - t_report > args_cli.report_s:
+            dt = time.time() - t_report
+            placed_now = total_placed + sum(len(c.placed) for i, c in enumerate(ctrls) if active[i])
+            print(f"[INFO]: {time.time() - t_start:.0f} s: {n_done} scene(s) done, {placed_now} vials placed | last "
+                  f"{dt:.0f} s: {(step - steps_at_report) / dt:.1f} steps/s, {3600 * (placed_now - placed_at_report) / dt:.0f} "
+                  f"vials/h" + (f", {recorder.queued} episodes saved, writer backlog {recorder.backlog()}" if recorder else ""),
+                  flush=True)
+            t_report, placed_at_report, steps_at_report = time.time(), placed_now, step
+    if stop_reason:
+        print(f"[INFO]: {stop_reason}, stopping", flush=True)
+    if recorder is not None:
+        recorder.abort_open_episodes()
+    for i in range(n_envs):
+        if active[i]:
+            total_placed += len(ctrls[i].placed)
     wall = time.time() - t_start
-    print(f"[INFO]: placed {total_placed} vials over {n_batches} scene(s) x {n_envs} env(s) in {wall:.0f} s wall "
-          f"({3600 * total_placed / max(wall, 1e-6):.0f} vials/h)", flush=True)
+    print(f"[INFO]: placed {total_placed} vials in {n_done} finished scene(s) over {n_envs} env(s), {step} steps "
+          f"({env_steps} env-steps), {wall:.0f} s wall: {step / max(wall, 1e-6):.1f} steps/s, "
+          f"{3600 * total_placed / max(wall, 1e-6):.0f} vials/h", flush=True)
     if recorder is not None:
         recorder.wait_until_written()
     env.close()

@@ -41,9 +41,23 @@ def _first_prim_path(asset) -> str:
     return sim_utils.find_matching_prims(asset.cfg.prim_path)[0].GetPath().pathString
 
 
+# How a per-env prim path can be written: in a config, and after Isaac Lab 3.x resolved it on the scene's assets
+_ENV_NS_PATTERNS = ("{ENV_REGEX_NS}", "/World/envs/env_[^/]+", "/World/envs/env_.*")
+
+
+def _is_per_env_path(path: str) -> bool:
+    return path.startswith(_ENV_NS_PATTERNS)
+
+
 def _env_prim_path(path: str, env_id: int) -> str:
-    """Prim path of one env from an env-regex path ("/World/envs/env_.*/X" or "{ENV_REGEX_NS}/X")."""
-    return path.replace("{ENV_REGEX_NS}", f"/World/envs/env_{env_id}").replace("env_.*", f"env_{env_id}")
+    """Prim path of one env from a per-env path ("{ENV_REGEX_NS}/X", or as resolved, "/World/envs/env_[^/]+/X").
+
+    Raises on anything else, so a wrong path can't make an event silently skip every env.
+    """
+    for pattern in _ENV_NS_PATTERNS:
+        if path.startswith(pattern):
+            return f"/World/envs/env_{env_id}" + path[len(pattern):]
+    raise ValueError(f"not a per-env prim path: {path!r}")
 
 
 def _resolve_env_ids(env, env_ids) -> torch.Tensor:
@@ -283,59 +297,43 @@ def randomize_sky_light(
     textures_root: str,
     asset_cfg: SceneEntityCfg = None,
 ):
+    """Random HDRI, exposure, colour temperature and yaw for the dome light.
 
+    The tasks spawn one global dome at /World/sky_light: one sample, and resetting any env changes it for all.
+    With a per-env dome (prim path under ``{ENV_REGEX_NS}``, as the IK agent sets up for several envs), each
+    reset env gets its own sample and the other envs keep theirs.
+    """
     env_ids = _resolve_env_ids(env, env_ids)
-    stage = get_current_stage()
     asset = env.scene[asset_cfg.name]
-    asset_prim_path = _first_prim_path(asset)
-
-    exposure = math_utils.sample_uniform(*exposure_range, (1,), device="cpu").item()
-    temperature = math_utils.sample_uniform(*temperature_range, (1,), device="cpu").item()
-
-    # list all .exr files in the textures_root
     textures = glob.glob(os.path.join(textures_root, "*.exr"))
-    # get a random texture (using torch)
-
     if not textures:
         print("[WARNING] No textures found in the textures_root")
         return
+    with open(os.path.join(textures_root, "yaw_mapping.yaml"), "r") as f:
+        yaw_mappings = yaml.safe_load(f)
 
-    texture = torch.randint(0, len(textures), (1,), device="cpu").item()
-    texture = textures[texture]
+    path = asset.cfg.prim_path
+    if _is_per_env_path(path):
+        prim_paths = [_env_prim_path(path, int(i)) for i in env_ids.tolist()]
+    else:
+        prim_paths = [_first_prim_path(asset)]
 
-    yaw_mapping_path = os.path.join(textures_root, "yaw_mapping.yaml")
-    with open(yaw_mapping_path, 'r') as f:
-        yaw_mapping = yaml.safe_load(f)
-
-    yaw_mapping = yaw_mapping.get(os.path.basename(texture), None)
-
-    range_list = [
-        (0.0, 0.0),
-        (0.0, 0.0),
-        (
-            yaw_mapping[0] if yaw_mapping else 0.0,
-            yaw_mapping[1] if yaw_mapping else 0.0,
-        ),
-    ]
-    ranges = torch.tensor(range_list, device=env.unwrapped.device)
-    # the dome light is one global prim shared by every env: one sample (resetting any env changes it for all)
-    rand_samples = math_utils.sample_uniform(
-        ranges[:, 0], ranges[:, 1], (1, 3), device=env.unwrapped.device
-    )
-    orientations = math_utils.quat_from_euler_xyz(
-        rand_samples[:, 0], rand_samples[:, 1], rand_samples[:, 2]
-    )
-
-    asset_xform = XFormPrim(prim_paths_expr=asset_prim_path)
-
-    with Sdf.ChangeBlock():
-        asset_xform.set_local_poses(orientations=orientations)
-        prim = stage.GetPrimAtPath(asset_prim_path)
-        if prim.IsValid():
-            prim.GetAttribute("inputs:exposure").Set(exposure)
-            prim.GetAttribute("inputs:colorTemperature").Set(temperature)
-            texture = Sdf.AssetPath(texture)
-            prim.GetAttribute("inputs:texture:file").Set(texture)
+    stage = get_current_stage()
+    for prim_path in prim_paths:
+        exposure = math_utils.sample_uniform(*exposure_range, (1,), device="cpu").item()
+        temperature = math_utils.sample_uniform(*temperature_range, (1,), device="cpu").item()
+        texture = textures[torch.randint(0, len(textures), (1,), device="cpu").item()]
+        yaw_range = yaw_mappings.get(os.path.basename(texture), None) or (0.0, 0.0)
+        yaw = math_utils.sample_uniform(float(yaw_range[0]), float(yaw_range[1]), (1,), device=env.unwrapped.device)
+        zero = torch.zeros_like(yaw)
+        orientations = math_utils.quat_from_euler_xyz(zero, zero, yaw)
+        with Sdf.ChangeBlock():
+            XFormPrim(prim_paths_expr=prim_path).set_local_poses(orientations=orientations)
+            prim = stage.GetPrimAtPath(prim_path)
+            if prim.IsValid():
+                prim.GetAttribute("inputs:exposure").Set(exposure)
+                prim.GetAttribute("inputs:colorTemperature").Set(temperature)
+                prim.GetAttribute("inputs:texture:file").Set(Sdf.AssetPath(texture))
 
 
 def random_asset_pose(
