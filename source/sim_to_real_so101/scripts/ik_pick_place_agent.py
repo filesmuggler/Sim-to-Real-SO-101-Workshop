@@ -77,6 +77,7 @@ import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import parse_env_cfg
 
 import sim_to_real_so101.tasks  # noqa: F401
+from sim_to_real_so101.utils.multi_env_render import compensate_tiled_dof, partition_env_lights
 from sim_to_real_so101.utils.vial_pick_place import PickPlaceCfg, VialPickPlaceController
 
 
@@ -272,6 +273,12 @@ def main():
     env = gym.make(args_cli.task, cfg=env_cfg)
     u = env.unwrapped
     n_envs = u.num_envs
+    if n_envs > 1:
+        # keep each env's images the same as with one env (see utils/multi_env_render.py)
+        n_lights = partition_env_lights(env)
+        dof = compensate_tiled_dof(env)
+        print(f"[INFO]: {n_envs} envs: {n_lights} lights partitioned per env"
+              + (f", depth of field compensated for the tiled render ({', '.join(dof)})" if dof else ""), flush=True)
     if args_cli.frames_dir:
         os.makedirs(args_cli.frames_dir, exist_ok=True)
     recorder = None
