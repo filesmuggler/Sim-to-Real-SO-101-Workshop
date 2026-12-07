@@ -146,10 +146,11 @@ controller, and, when recording, its own episodes. All of them go into the same 
 
 ```bash
 python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_envs 4 --viz kit          # watch 4 envs
-python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_envs 4 --num_dataset_episodes 200 \
+OMP_NUM_THREADS=4 python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_envs 4 --num_dataset_episodes 200 \
     --repo_id <hub-user>/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
 ```
 
+- **Set `OMP_NUM_THREADS=4`.** It makes 4 envs about 30% faster (see "Throughput").
 - **Each env resets on its own.** As soon as an env's vials are all placed or given up on, that env alone gets a
   new scene; the others keep going. `--scenes M` counts scenes over all envs. The default is one per env.
   Internally the agent adds a `scene_done` termination term that it sets itself, so Isaac Lab resets just
@@ -194,38 +195,49 @@ Per-env resets, verified on 2026-12-07 (NoWalls-DR, 4 envs, recording):
 
 ### Throughput
 
-RTX 4090 Laptop GPU (16 GB), i9-13980HX, NoWalls-DR, one scene per env, without recording (2026-12-07):
+RTX 4090 Laptop GPU (16 GB), i9-13980HX (32 threads), `-NoWalls-DR`, seed 7, per-env resets, no recording
+(2026-12-07). Each run lasted 10 minutes; the numbers are averaged over the periodic report lines from minute 2
+to minute 9 (about 7 minutes of steady state).
 
-| Envs | Steps/s | Env-steps/s | Vials/h | Peak GPU memory | GPU load |
-|---|---|---|---|---|---|
-| 1 | 20.9 | 21 | 54 | 5.4 GB | |
-| 2 | 16.5 | 33 | 99 | 5.6 GB | |
-| 4 | 11.3 | 45 | 95 | 6.0 GB | 61% |
-| 8 | (stopped early) | | 16 vials in the first 7 min | 7.4 GB | 14% |
+| Envs | Options | Steps/s | Env-steps/s | Vials in 7 min | Peak GPU memory | GPU load |
+|---|---|---|---|---|---|---|
+| 1 | | 20.7 | 21 | 5 | 5.2 GB | 45% |
+| 2 | | 16.2 | 32 | 9 | 5.5 GB | 44% |
+| 4 | | 10.8 | 43 | 12 | 6.0 GB | 42% |
+| 8 | | 6.6 | 52 | 21 | 7.3 GB | 39% |
+| 4 | `--camera_hz 30 --rgb_only` | 10.8 | 43 | 13 | 7.2 GB | 43% |
+| 8 | `--camera_hz 30 --rgb_only` | 6.3 | 51 | 20 | 6.9 GB | 38% |
+| 4 | `--camera_hz 30 --rgb_only --render_preset fast` | 12.0 | 48 | 13 | 6.8 GB | 39% |
+| 8 | `--camera_hz 30 --rgb_only --render_preset fast` | 7.7 | 61 | 18 | 6.4 GB | 38% |
+| **4** | **`OMP_NUM_THREADS=4`** | **14.0** | **56** | **17** | 6.0 GB | 56% |
+| **8** | **`OMP_NUM_THREADS=4`** (1 or 2: the same) | **9.1** | **73** | **22** | 7.3 GB | 56% |
 
-Vials/h is over one scene per env, with all envs resetting together (before per-env resets).
+Steps/s is the sim loop rate; every env advances one step per loop, so env-steps/s is the total work done. A
+vial takes 1,000–1,500 env-steps, so the vial counts are small and noisy; compare env-steps/s.
 
+- **Cap PyTorch's CPU threads.** Each controller runs its IK as small PyTorch ops on the CPU, one env after
+  another, and by default PyTorch spreads each tiny op over all 32 threads. With `OMP_NUM_THREADS=4` set before
+  launching, 4 envs ran 30% faster and 8 envs 38% faster. 1, 2 and 4 threads gave the same result at 8 envs.
+- **The CPU IK is the limit, not rendering.** The GPU stayed below 60% load in every run. Rendering half as
+  often (`--camera_hz 30`) made no difference. The fast render preset gained 11–17%, but its images look
+  different, so don't mix it into a dataset recorded without it.
 - **GPU memory is not the limit.** Each env adds about 0.2 GB.
-- **Up to 4 envs, rendering is the limit.** There are two cameras per env on every env step.
-- **At 8 envs, the CPU is the limit.** Each controller runs its IK as small PyTorch ops on the CPU, one env
-  after another, and PyTorch spreads each tiny op over all 32 threads (the process sat at ~2,400% CPU with the
-  GPU at 14%).
 - **The writer slows the sim while it encodes.** It is a thread in the same process: the sim dropped from
-  10.9 to 6 steps/s during a long episode's encode.
-- **Before per-env resets,** all envs reset together, so finished envs idled until the slowest one was done. That
-  is why 4 envs gave no more vials/h than 2 (95 against 99), although they ran 36% more env-steps/s.
+  10.9 to 6 steps/s during a long episode's encode (4 envs, recording).
+- **A rare renderer crash.** One 2-env run segfaulted after 5 minutes inside Isaac Sim's
+  `omni.syntheticdata` plugin; a rerun of the same config didn't. It was the only crash in about 5 hours of
+  multi-env runs.
 
-Options that trade image fidelity or detail for speed:
+Option notes:
 - **`--camera_hz 30`** renders only every other env step (`sim.render_interval`). The dataset is 30 fps anyway,
   and the recorder captures exactly the rendered steps. The controller works from sim state, so it doesn't need
   the images.
 - **`--rgb_only`** drops the depth and segmentation outputs, which the dataset doesn't store.
-- **`--render_preset fast`** turns off translucency, reflections, GI and AO and uses DLSS performance mode. The
-  images look different, so don't mix it into a dataset recorded without it.
+- **`--render_preset fast`** turns off translucency, reflections, GI and AO and uses DLSS performance mode.
 
 Next steps for many more envs (for example 100 on a 48 GB L40S): batch the IK of all envs into one GPU solve,
-cap PyTorch's CPU threads, move episode encoding to separate processes (or NVENC), and stream frames to the
-encoder instead of buffering whole episodes in RAM.
+move episode encoding to separate processes (or NVENC), and stream frames to the encoder instead of buffering
+whole episodes in RAM.
 
 ## Self-collision (camera mount vs the arm)
 
@@ -290,10 +302,10 @@ the same way (3 of about 40 vials). The polar search (see "How a vial is moved")
 
 - **Privileged state.** The controller reads vial, rack and gripper poses from the sim. Moving it to the
   real robot would need a pose estimate for the vials and the rack.
-- **Up to about 4 envs pay off** on a laptop GPU; beyond that the per-env CPU IK limits throughput (see
-  "Running several envs in parallel").
+- **The CPU IK limits throughput.** 8 envs do about 3.5x the work of 1 env (with `OMP_NUM_THREADS=4`); more
+  envs need the IK batched on the GPU (see "Throughput").
 - **Knocked-over vials.** A vial knocked off its side (by the arm or a neighbour) is given up on, because the
-  planner only picks lying vials (1 of 45 in the regrasp test below).
+  planner only picks lying vials (1 of 45 in the regrasp test above).
 - **Slow.** It takes roughly 25–30 s of sim time per vial with a regrasp, because the moves are deliberately
   slow. On the `*-Eval` tasks the script switches off their 7.5 s timeout (see "When an episode ends").
 - **Scripted, not human, motion.** Recorded episodes are slow and very regular (25–30 s per vial with a
