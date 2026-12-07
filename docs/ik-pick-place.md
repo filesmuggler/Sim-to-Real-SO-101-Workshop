@@ -64,6 +64,29 @@ IK targets are expressed in terms of what matters for each stage:
 - **Insert:** vial-bottom position plus "vial axis up", with the vial's pose in the gripper measured after
   the grasp. Rotation about the vial axis is left free.
 
+## When an episode ends
+
+An episode ends only when every vial is in the rack or has been given up on. No timer cuts a pick-and-place
+off half-way:
+
+- **No step limit.** `--max_steps` is off by default. Set it only as a hard cap; the script warns if an
+  episode hits it.
+- **No env terminations.** The script switches off the task's termination terms, so the env never resets
+  mid-transfer. The `-Eval` tasks would otherwise time out after 7.5 s and end at the first placed vial.
+  `--keep_terminations` keeps them.
+- **Retries.** A failed attempt (missed grasp, failed insert, no free regrasp spot) is followed by a recovery:
+  the arm opens, backs off upwards and goes home. The vial is then retried, up to `PickPlaceCfg.max_attempts`
+  (3) attempts.
+- **Bad slots.** A slot the arm can't reach with that vial is excluded for it, and another slot is tried.
+- **Giving up.** A vial is given up on right away only when it can't be picked: no grasp reaches it ("out of
+  reach"), or it isn't lying on the table, for example knocked upright. The planner only picks lying vials.
+- **Stall guard.** Each attempt is aborted, then recovered and retried, if it runs past `max_attempt_s`
+  (120 s of sim time). A normal attempt, regrasp included, takes 25–30 s. This only stops a stuck attempt
+  from hanging the episode.
+
+The summary line lists placed vials and each skipped vial with its reason, for example
+`skipped vial_2 (out of reach)`.
+
 ## Self-collision (camera mount vs the arm)
 
 The robot is simulated with self-collisions off (`enabled_self_collisions=False`), so PhysX lets the gripper and its
@@ -114,6 +137,6 @@ Isaac Lab 3.0 container, headless, with cameras on:
   real robot would need a pose estimate for the vials and the rack.
 - **One env.** `num_envs = 1`, like the teleop scripts.
 - **Slow.** It takes roughly 25–30 s of sim time per vial with a regrasp, because the moves are deliberately
-  slow. The `*-Eval` tasks time out after 7.5 s, so use the non-eval tasks.
+  slow. On the `*-Eval` tasks the script switches off their 7.5 s timeout (see "When an episode ends").
 - **No dataset recording yet.** The actions are sim joint radians. `LeRobotSO101Interface.get_raw_actions_from_radians`
   converts them to the leader-arm units the recorder stores, so hooking up `LeRobotRecorder` is the next step.

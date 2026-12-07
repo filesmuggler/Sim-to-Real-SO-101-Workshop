@@ -50,6 +50,10 @@ JAW_CLOSED = -0.17
 GRIPPER_UNDERSIDE_Y = -0.028
 
 
+class TransferTimeout(Exception):
+    """Raised into the motion generator when one pick-and-place attempt runs past its time budget."""
+
+
 @dataclass
 class PickPlaceCfg:
     grasp_s: float = 0.062  # straight-down grasp point, distance from vial root towards the cap
@@ -64,6 +68,8 @@ class PickPlaceCfg:
     integral_gain: float = 0.04  # per step, joint-space sag compensation
     integral_limit: float = 0.15  # rad
     ik_iters_track: int = 12
+    max_attempts: int = 3  # pick-and-place attempts per vial before giving up on it
+    max_attempt_s: float = 120.0  # sim seconds per attempt before it is aborted (stall guard, not a deadline)
     verbose: bool = True
 
 
@@ -187,6 +193,7 @@ class VialPickPlaceController:
         return bool((p[0] > 0) & (p[0] < RACK_SIZE) & (p[1] > 0) & (p[1] < RACK_SIZE) & (p[2] < 0.1))
 
     def _log(self, msg):
+        self._last_log = msg
         if self.cfg.verbose:
             print(f"[PICKPLACE] {msg}", flush=True)
 
@@ -197,9 +204,17 @@ class VialPickPlaceController:
         self.bias = torch.zeros(5, dtype=D)
         self.reserved_slots: set[int] = set()
         self.placed: list[str] = []
-        self.failed: list[str] = []
+        self.failed: list[str] = []  # vials given up on; the reason is in self.skipped
+        self.skipped: dict[str, str] = {}
+        self.attempts: dict[str, int] = {}
+        self.bad_slots: dict[str, set] = {}
+        self._fail_kind: str | None = None
+        self._in_attempt = False
+        self._attempt_steps = 0
         self.done = False
         self.max_self_penetration = 0.0
+        self._last_log = "start"
+        self._stage = "start"
         self._steps = 0
         self._gen = self._run()
 
@@ -207,8 +222,14 @@ class VialPickPlaceController:
         q_meas = self._q()
         if self.q_cmd is None:
             self.q_cmd = q_meas.clone()
+        if self._in_attempt:
+            self._attempt_steps += 1
         try:
-            q_plan, jaw = next(self._gen)
+            if self._in_attempt and self._attempt_steps * self.env.step_dt > self.cfg.max_attempt_s:
+                self._in_attempt = False
+                q_plan, jaw = self._gen.throw(TransferTimeout())
+            else:
+                q_plan, jaw = next(self._gen)
             self.q_cmd, self.jaw_cmd = q_plan.clone(), jaw
         except StopIteration:
             self.done = True
@@ -220,6 +241,10 @@ class VialPickPlaceController:
         self._steps += 1
         if self._steps > 120:  # after the arm has left the env's reset pose
             depth = float(self.kin.collision_depth(q_meas[None], self._base_T())[0])
+            if depth > 0.004 and depth > self.max_self_penetration + 0.002:
+                planned = float(self.kin.collision_depth(self.q_cmd[None], self._base_T())[0])
+                self._log(f"warning: tool {depth*1000:.1f} mm into the arm's collision boxes (planned {planned*1000:.1f} mm) "
+                          f"during {self._stage}, after: {self._last_log}")
             self.max_self_penetration = max(self.max_self_penetration, depth)
         q_out = torch.clamp(self.q_cmd + self.bias, self.kin.q_lower, self.kin.q_upper)
         action = torch.zeros(1, 6, device=self.device)
@@ -255,6 +280,7 @@ class VialPickPlaceController:
 
     # ------------------------------------------------------------------ motion primitives (generators)
     def _hold(self, steps, jaw=None):
+        self._stage = "hold"
         q = self.q_cmd.clone()
         for _ in range(steps):
             yield q, (self.jaw_cmd if jaw is None else jaw)
@@ -279,6 +305,7 @@ class VialPickPlaceController:
         return best[1], best[0]
 
     def _move_joints(self, q_goal, duration_s, jaw=None, jaw_goal=None):
+        self._stage = "joint move" if jaw_goal is None or (q_goal - self.q_cmd).abs().max() > 1e-6 else "jaw move"
         q0 = self.q_cmd.clone()
         j0 = self.jaw_cmd if jaw is None else jaw
         j1 = j0 if jaw_goal is None else jaw_goal
@@ -300,6 +327,7 @@ class VialPickPlaceController:
 
     def _move_cart(self, point_g, target_fn, axes_fn, duration_s, jaw=None):
         """Straight-line task-space move. target_fn(s)/axes_fn(s) give the target at s in [0, 1]."""
+        self._stage = "cartesian move"
         n = max(1, int(duration_s / self.env.step_dt))
         q = self.q_cmd.clone()
         jaw = self.jaw_cmd if jaw is None else jaw
@@ -309,6 +337,7 @@ class VialPickPlaceController:
             yield q, jaw
 
     def _wait_settled(self, max_steps=90, tol=0.005):
+        self._stage = "settle"
         for i in range(max_steps):
             yield self.q_cmd.clone(), self.jaw_cmd
             if i > 10 and (self.q_cmd - self._q()).abs().max() < tol:
@@ -359,30 +388,89 @@ class VialPickPlaceController:
         return best
 
     # ------------------------------------------------------------------ high-level steps
+    def _skip(self, name, reason):
+        self.skipped[name] = reason
+        self.failed.append(name)
+        self._log(f"{name}: skipped ({reason})")
+
+    def _vial_state(self, name) -> str:
+        """'in_rack', 'lying' (on its side on the table, pickable), 'standing' (upright off the rack) or 'other'."""
+        if self._in_rack(name):
+            return "in_rack"
+        V = self._vial_T(name)
+        if abs(float(V[2, 2])) < 0.3 and float(V[2, 3]) < 0.08:
+            return "lying"
+        if abs(float(V[2, 2])) > 0.9:
+            return "standing"
+        return "other"
+
     def _run(self):
+        """Move every vial into the rack. A vial is only given up on when it is out of reach, not in a
+        pickable state, or after cfg.max_attempts failed attempts; every attempt runs to completion."""
         yield from self._hold(30)
         while True:
             if self.max_vials is not None and len(self.placed) >= self.max_vials:
                 break
-            todo = [n for n in self.vial_names if n not in self.placed and n not in self.failed and not self._in_rack(n)]
-            slot = self._choose_slot()
-            if not todo or slot is None:
+            todo = [n for n in self.vial_names if n not in self.placed and n not in self.skipped and not self._in_rack(n)]
+            if not todo:
+                break
+            if self._choose_slot() is None:
+                self._log("rack is full")
                 break
             name = self._choose_vial(todo)
-            self._log(f"next: {name} -> slot {slot}")
-            ok = yield from self._transfer(name, slot)
-            if ok:
+            state = self._vial_state(name)
+            if state != "lying":
+                self._skip(name, f"not lying on the table ({state}), the planner only picks lying vials")
+                continue
+            slot = self._choose_slot(exclude=self.bad_slots.get(name, set()))
+            if slot is None:
+                self._skip(name, "no free slot reachable with this vial")
+                continue
+            self.attempts[name] = self.attempts.get(name, 0) + 1
+            self._log(f"next: {name} -> slot {slot} (attempt {self.attempts[name]}/{self.cfg.max_attempts})")
+            self._fail_kind = None
+            self._attempt_steps, self._in_attempt = 0, True
+            try:
+                ok = yield from self._transfer(name, slot)
+            except TransferTimeout:
+                ok = False
+                self._fail_kind = "timeout"
+                self._log(f"{name}: attempt took longer than {self.cfg.max_attempt_s:.0f} s, aborting it")
+            finally:
+                self._in_attempt = False
+            if ok or self._in_rack(name):
                 self.placed.append(name)
+                continue
+            self.reserved_slots.discard(slot)
+            if self._fail_kind == "bad_slot":
+                self.bad_slots.setdefault(name, set()).add(slot)
+            yield from self._recover()
+            if self._fail_kind == "out_of_reach":
+                self._skip(name, "out of reach")
+            elif self.attempts[name] >= self.cfg.max_attempts:
+                self._skip(name, f"still not placed after {self.attempts[name]} attempts")
             else:
-                self.failed.append(name)
-        self._log(f"finished: placed={self.placed} failed={self.failed}, "
+                self._log(f"{name}: attempt failed, retrying")
+        skipped = ", ".join(f"{n} ({r})" for n, r in self.skipped.items()) or "none"
+        self._log(f"finished: placed={self.placed} skipped={skipped}, "
                   f"deepest tool-into-arm penetration (model) {self.max_self_penetration*1000:.1f} mm")
         yield from self._move_joints(self.q_home, 1.5, jaw_goal=JAW_CLOSED)
         yield from self._hold(30)
 
-    def _choose_slot(self):
+    def _recover(self):
+        """After a failed attempt: let go, back off upwards, and return home."""
+        yield from self._move_joints(self.q_cmd, 0.4, jaw_goal=JAW_OPEN)
+        G = self._gripper_T()
+        p0 = (G[:3, :3] @ self.kin.tcp_g + G[:3, 3]).clone()
+        p1 = p0 + UP * 0.06
+        keep = [AxisTarget(torch.tensor([0, 0, -1.0], dtype=D), -G[:3, 2], 0.15)]
+        yield from self._move_cart(self.kin.tcp_g, lambda s: p0 + (p1 - p0) * s, lambda s: keep, 0.8)
+        yield from self._move_joints(self.q_home, 1.5, jaw_goal=JAW_CLOSED)
+        yield from self._hold(30)
+
+    def _choose_slot(self, exclude=()):
         slots = self._slots_w()
-        occupied = set(self.reserved_slots)
+        occupied = set(self.reserved_slots) | set(exclude)
         for n in self.vial_names:
             V = self._vial_T(n)
             d = (slots[:, :2] - V[:3, 3][:2]).norm(dim=1)
@@ -489,6 +577,7 @@ class VialPickPlaceController:
                 break
         if best is None:
             self._log(f"{name}: no tilted grasp found")
+            self._fail_kind = "out_of_reach"
             return False
         _, tilt_deg, sign, q_h = best
         self._log(f"{name}: tilted grasp at {tilt_deg:.0f} deg")
@@ -591,6 +680,7 @@ class VialPickPlaceController:
         if not ok:
             self._log(f"{name}: no IK above slot {slot} ({pe*1000:.1f} mm, {math.degrees(ae):.1f} deg)")
             self.reserved_slots.discard(slot)
+            self._fail_kind = "bad_slot"
             return False
         # how deep can we go before the gripper underside reaches the rack top?
         tcp_above_bottom = float((self.kin.tcp_g - bottom_g) @ axis_g)

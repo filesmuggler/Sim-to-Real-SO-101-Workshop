@@ -17,7 +17,10 @@ parser = argparse.ArgumentParser(description="Scripted IK pick-and-place agent f
 parser.add_argument("--task", type=str, default="Lerobot-So101-Teleop-Vials-To-Rack-NoWalls-DR", help="Name of the task.")
 parser.add_argument("--episodes", type=int, default=1, help="Number of episodes to run.")
 parser.add_argument("--max_vials", type=int, default=None, help="Stop after placing this many vials (default: all).")
-parser.add_argument("--max_steps", type=int, default=6000, help="Step budget per episode.")
+parser.add_argument("--max_steps", type=int, default=None,
+                    help="Hard step cap per episode (default: none; an episode ends when every vial is placed or skipped).")
+parser.add_argument("--keep_terminations", action="store_true", default=False,
+                    help="Keep the task's termination terms (the -Eval tasks time out after 7.5 s and end at the first placed vial).")
 parser.add_argument("--seed", type=int, default=101, help="Environment seed.")
 parser.add_argument("--frames_dir", type=str, default=None, help="Save external-camera PNGs here (debugging).")
 parser.add_argument("--frames_every", type=int, default=15, help="Save every N-th frame.")
@@ -57,6 +60,10 @@ def _save_frame(obs, path):
 def main():
     env_cfg = parse_env_cfg(args_cli.task, device=args_cli.device, num_envs=1)
     env_cfg.seed = args_cli.seed
+    if getattr(env_cfg, "terminations", None) is not None and not args_cli.keep_terminations:
+        # don't let the env reset in the middle of a pick-and-place (time out / first-success terminations)
+        print("[INFO]: disabling the task's termination terms (pass --keep_terminations to keep them)", flush=True)
+        env_cfg.terminations = None
     env = gym.make(args_cli.task, cfg=env_cfg)
     if args_cli.frames_dir:
         os.makedirs(args_cli.frames_dir, exist_ok=True)
@@ -69,8 +76,10 @@ def main():
             obs, _ = env.reset()
         ctrl = VialPickPlaceController(env, max_vials=args_cli.max_vials)
         print(f"[INFO]: episode {episode}", flush=True)
-        for step in range(args_cli.max_steps):
-            if not simulation_app.is_running():
+        step = 0
+        while simulation_app.is_running():
+            if args_cli.max_steps is not None and step >= args_cli.max_steps:
+                print(f"[WARNING]: episode {episode} hit --max_steps {args_cli.max_steps} before finishing", flush=True)
                 break
             with torch.inference_mode():
                 action = ctrl.step()
@@ -82,8 +91,10 @@ def main():
                 break
             if ctrl.done:
                 break
+            step += 1
         results.append((len(ctrl.placed), ctrl.placed, ctrl.failed, step))
-        print(f"[INFO]: episode {episode}: placed {ctrl.placed}, failed {ctrl.failed}, steps {step}", flush=True)
+        skipped = ", ".join(f"{n} ({r})" for n, r in ctrl.skipped.items()) or "none"
+        print(f"[INFO]: episode {episode}: placed {ctrl.placed}, skipped {skipped}, steps {step}", flush=True)
 
     total = sum(r[0] for r in results)
     print(f"[INFO]: placed {total} vials over {len(results)} episode(s)", flush=True)
