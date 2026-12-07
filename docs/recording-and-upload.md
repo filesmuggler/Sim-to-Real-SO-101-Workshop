@@ -57,13 +57,39 @@ in the printed Gym observation space is only the declared space.
 
 ## Uploading to the Hugging Face Hub
 
+### Authenticate: keep the token on the host
+
+The container runs with `--rm`, so a login made inside it (`hf auth login`) is gone when it stops. Keep the
+token on the host and hand it to the container instead. Create a token with **Write** access at
+https://huggingface.co/settings/tokens, then save it once, on the host:
+
+```bash
+mkdir -p ~/.cache/huggingface
+read -rs -p "HF token: " T && printf '%s' "$T" > ~/.cache/huggingface/token && chmod 600 ~/.cache/huggingface/token; unset T
+```
+
+Either way below, the token reaches the container as `HF_TOKEN`, which `huggingface_hub` and LeRobot pick up:
+
+- **Per session:** `docker exec -it -e HF_TOKEN="$(cat ~/.cache/huggingface/token)" teleop bash`
+- **For every session:** the `docker run` command in [docker/README.md](../docker/README.md) passes
+  `-e HF_TOKEN="$(cat ~/.cache/huggingface/token 2>/dev/null)"`. Without a token file it passes an empty value,
+  which is ignored.
+
+Check with `hf auth whoami`: it should print your Hub username.
+
+Notes:
+- **Don't put the token in `docker/env`.** That file is tracked in Git.
+- **Pass it as `-e`, not `-v`.** Mounting `~/.cache/huggingface/token` with `-v` would make Docker create a
+  root-owned *directory* named `token` on the host if the file doesn't exist yet.
+- **It's visible to the container's inspector.** An environment variable shows up in `docker inspect teleop`.
+  Use the per-session form if that matters on a shared machine.
+
+### Push
+
 Run inside the teleop container (it has `lerobot` and the `hf` CLI):
 
 ```bash
-# 1. log in with a token that has write access: https://huggingface.co/settings/tokens
-hf auth login
-
-# 2. push (repo id is your Hub user/name, regardless of --repo_id used while recording)
+# push (repo id is your Hub user/name, regardless of --repo_id used while recording)
 python -c "
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 LeRobotDataset('filesmuggler/<name>', root='datasets/<name>').push_to_hub(private=True)
@@ -75,6 +101,7 @@ Then check `https://huggingface.co/datasets/filesmuggler/<name>`.
 - **Use `push_to_hub`, not a plain `hf upload`.** It also creates the `v3.0` codebase-version tag that LeRobot
   needs to load the dataset from the Hub, plus a dataset card. Useful options: `private`, `tags=[...]`,
   `push_videos=False` (data only), `upload_large_folder=True` (big datasets, resumable).
-- **The login doesn't survive a container restart**, because only the calibration subfolder of
-  `~/.cache/huggingface` is mounted. Either log in again, or add `-e HF_TOKEN=hf_...` to `docker run`.
+- **A login made inside the container doesn't survive it stopping** (`--rm`, and only the calibration
+  subfolder of `~/.cache/huggingface` is mounted). That's why the token lives on the host; see
+  "Authenticate" above.
 - To load it elsewhere: `LeRobotDataset('filesmuggler/<name>')`.

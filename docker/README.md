@@ -21,6 +21,7 @@ export LEROBOT_CALIB=.cache/huggingface/lerobot/calibration
 docker run --name teleop -it --privileged --gpus all -e "ACCEPT_EULA=Y" --rm --network=host \
    -e "PRIVACY_CONSENT=Y" \
    -e DISPLAY \
+   -e HF_TOKEN="$(cat ~/.cache/huggingface/token 2>/dev/null)" \
    -v /dev:/dev \
    -v /run/udev:/run/udev:ro \
    -v $HOME/.Xauthority:/root/.Xauthority \
@@ -40,6 +41,10 @@ docker run --name teleop -it --privileged --gpus all -e "ACCEPT_EULA=Y" --rm --n
    -v $(pwd)/docker/real/scripts:/workspace/Sim-to-Real-SO-101-Workshop/docker/real/scripts \
    teleop-docker:latest
 ```
+
+`HF_TOKEN` is read from `~/.cache/huggingface/token` on the host, for uploading datasets to the Hugging Face
+Hub. It's empty and harmless if the file doesn't exist. See
+[docs/recording-and-upload.md](../docs/recording-and-upload.md#authenticate-keep-the-token-on-the-host).
 
 ### Calibrate 
 
