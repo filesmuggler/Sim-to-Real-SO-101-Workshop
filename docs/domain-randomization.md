@@ -34,6 +34,12 @@ so you know what a recorded or evaluated episode can vary in. Values are taken f
 The `-Eval` task uses the non-DR events (orange robot, blue caps, no sky light, fixed layout). `-DR-Eval` uses
 the DR events.
 
+**With several envs** (`num_envs > 1`), every event samples each reset env on its own, except the sky. The DR
+tasks spawn a single global dome light (`/World/sky_light`), so `reset_sky_light` draws one sample, and resetting
+any env changes the sky in all of them. The IK agent gives each env its own dome when it runs more than one env
+(see [ik-pick-place.md](ik-pick-place.md#running-several-envs-in-parallel)), and the event then draws one sky per
+reset env.
+
 ## Random layout
 
 `reset_vials_rack_random_layout` in `mdp/resets.py` rejection-samples the rack first, then each lying vial:
@@ -90,6 +96,16 @@ Verified on 2026-12-06: over 8 resets of `Vials-To-Rack-DR` the caps came out al
 - **Random layouts: one-at-a-time rejection sampling failed on about 5% of resets** (14 of 300 with three
   vials, ~280 ms each). Placing objects one by one can box the last vial out. Drawing 512 proposals per object
   vectorized and restarting the layout brought it to 0 of 500 at ~23 ms.
+- **Isaac Lab 3.x resolves `{ENV_REGEX_NS}` to `/World/envs/env_[^/]+`, not `env_.*`.** That's the form an
+  asset's `cfg.prim_path` has at runtime. A per-env event that built each env's path by replacing `env_.*`
+  produced paths that matched nothing, and because it skipped invalid prims, every colour, light and camera event
+  silently did nothing with several envs (all robots the default yellow, all caps blue). `_env_prim_path` in
+  `mdp/resets.py` now handles every form and raises on anything else.
+- **With several envs, instanced meshes use env 0's material.** The robot USD makes each link's `visuals` prim
+  instanceable, so every env shares one copy of the meshes, and their material binding resolves through env 0.
+  Each env's `Looks/material_a_3d_printed` got its own colour, but all robots rendered env 0's. Per-env material
+  randomization needs those prims de-instanced (`uninstance_env_visuals` in `utils/multi_env_render.py`; the IK
+  agent does it for `num_envs > 1`). The caps were fine: the vial USD isn't instanced.
 - **Test scripts must call `env.reset()` inside `torch.inference_mode()`** if they step inside it. Otherwise
   observation terms that update buffers in place (e.g. `any_vial_grasped`) fail with
   "Inplace update to inference tensor outside InferenceMode is not allowed".

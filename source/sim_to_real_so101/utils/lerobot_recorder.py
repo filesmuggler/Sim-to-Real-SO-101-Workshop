@@ -44,7 +44,9 @@ class LeRobotRecorder:
         save_mp4: bool = False,
         depth: bool = False, # not saved in lerobot dataset
         instance_id_seg: bool = False, # not saved in lerobot dataset
+        show_progress: bool = True,  # per-frame progress bar while an episode is written
     ):
+        self.show_progress = show_progress
 
         self.fps = fps
         self.dt = 1 / self.fps
@@ -342,7 +344,7 @@ class LeRobotRecorder:
                 
                 total_frames = episode["total_frames"]
 
-                for frame_index in tqdm(range(total_frames), desc="Processing frames", unit="frame"):
+                for frame_index in tqdm(range(total_frames), desc="Processing frames", unit="frame", disable=not self.show_progress):
                     rgb_buffers = {}
                     for camera_name in self.cameras.keys():
                         rgb_buffers[camera_name] = rgb_buffer_tensors[camera_name][frame_index]
