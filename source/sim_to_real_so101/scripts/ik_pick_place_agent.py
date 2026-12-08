@@ -52,6 +52,9 @@ parser.add_argument("--keep_terminations", action="store_true", default=False,
 parser.add_argument("--seed", type=int, default=101, help="Environment seed.")
 parser.add_argument("--max_attempts", type=int, default=3, help="Pick-and-place attempts per vial before it is given up on.")
 parser.add_argument("--max_attempt_s", type=float, default=120.0, help="Sim seconds per attempt before it is aborted.")
+parser.add_argument("--no_scene_avoidance", action="store_true", default=False,
+                    help="Don't check joint-space moves against the rack and the vials (the old behaviour, for comparison). "
+                         "Episodes in which the rack moves are still discarded.")
 parser.add_argument("--frames_dir", type=str, default=None, help="Save env 0's external-camera PNGs here (debugging).")
 parser.add_argument("--torch_threads", type=int, default=4,
                     help="PyTorch CPU threads (0: PyTorch's default, one per core). The controllers' IK is many tiny CPU ops, "
@@ -359,7 +362,8 @@ def main():
         recorder = VialEpisodeRecorder(env, args_cli.repo_id, args_cli.repo_root, args_cli.task_name,
                                        args_cli.record_fps, args_cli.record_buffer_s, target=args_cli.num_dataset_episodes)
 
-    pp_cfg = PickPlaceCfg(max_attempts=args_cli.max_attempts, max_attempt_s=args_cli.max_attempt_s)
+    pp_cfg = PickPlaceCfg(max_attempts=args_cli.max_attempts, max_attempt_s=args_cli.max_attempt_s,
+                          avoid_scene=not args_cli.no_scene_avoidance)
     if args_cli.scenes is None and args_cli.num_dataset_episodes is None:
         n_scenes = n_envs
     # reset inside inference mode: the task's grasp/placement terms keep state tensors that were
@@ -392,7 +396,8 @@ def main():
         skipped = ", ".join(f"{n} ({r})" for n, r in c.skipped.items()) or "none"
         tag = f" (env{i})" if n_envs > 1 else ""
         print(f"[INFO]: scene {scene_of[i]}{tag} {how}: placed {c.placed}, skipped {skipped}, {scene_step[i]} steps, "
-              f"{time.time() - scene_t0[i]:.0f} s wall", flush=True)
+              f"{time.time() - scene_t0[i]:.0f} s wall, rack moved at most {c.max_rack_shift[0]*1000:.1f} mm / "
+              f"{c.max_rack_shift[1]:.1f} deg during an episode", flush=True)
         if started < n_scenes and not (recorder is not None and recorder.target_reached):
             scene_of[i], started = started, started + 1
             scene_step[i], scene_t0[i] = 0, time.time()

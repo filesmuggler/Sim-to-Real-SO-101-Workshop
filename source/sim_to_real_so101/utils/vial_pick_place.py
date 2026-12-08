@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .so101_kinematics import AxisTarget, SO101Kinematics, pose_to_T
+from .so101_kinematics import AxisTarget, SO101Kinematics, _box_points, _box_sdf, pose_to_T
 
 D = torch.float64
 UP = torch.tensor([0.0, 0.0, 1.0], dtype=D)
@@ -33,9 +33,17 @@ UP = torch.tensor([0.0, 0.0, 1.0], dtype=D)
 VIAL_BOTTOM_Z = -0.017
 VIAL_CENTRE_Z = 0.041
 VIAL_BODY_RADIUS = 0.0157
+VIAL_TOP_Z = 0.0995  # cap top (collider extent)
+VIAL_RADIUS = 0.017  # collider radius (cap included)
 # Rack geometry (Vial_rack_simple.usda, rack root frame).
 RACK_SIZE = 0.12
 RACK_TOP_Z = 0.073
+RACK_BOTTOM_Z = -0.006  # collider extent
+
+# A joint-space move may get this much deeper into the scene margin than its start or end pose already is.
+SCENE_TOL = 0.001
+# Extra tool height tried for the up-over-down detour around the rack and vials (m, above the higher end).
+DETOUR_DZ = (0.03, 0.06, 0.09, 0.12, 0.16, 0.20)
 
 # Deepest modelled tool-vs-arm penetration (gripper + camera mount boxes vs base/shoulder/upper/fore-arm
 # boxes, see SO101Kinematics.collision_residual) that still counts as collision-free. The IK keeps a 5 mm margin.
@@ -76,6 +84,13 @@ class PickPlaceCfg:
     ik_iters_track: int = 12
     max_attempts: int = 3  # pick-and-place attempts per vial before giving up on it
     max_attempt_s: float = 120.0  # sim seconds per attempt before it is aborted (stall guard, not a deadline)
+    # joint-space moves keep the gripper, camera mount, upper arm, forearm and held vial this far from the rack
+    # and the other vials, going up, over and down when the straight move doesn't (off: the old behaviour)
+    avoid_scene: bool = True
+    scene_margin: float = 0.01
+    # a recorded episode in which the rack shifts or turns more than this is discarded (something hit it)
+    rack_moved_tol: float = 0.003  # m, horizontal
+    rack_turned_tol_deg: float = 2.0
     verbose: bool = True
 
 
@@ -118,8 +133,77 @@ class VialPickPlaceController:
             self._log("self-collision boxes (centre, size mm): tool " + ", ".join(
                 f"{(c*1000).numpy().round(0).tolist()} {(2*h*1000).numpy().round(0).tolist()}" for c, h in cm.tool_boxes)
                 + " | links " + ", ".join(f"#{i} {(2*h*1000).numpy().round(0).tolist()}" for i, c, h in cm.link_boxes))
+        # points checked against the rack and the vials: the gripper's and the moving jaw's collider meshes (boxes
+        # fitted to slices of each mesh: one box around the whole L-shaped gripper is up to 6 cm too big), the
+        # upper-arm and forearm boxes (their link frames), and the held vial's collider surface (vial frame)
+        self._tool_pts, self._jaw_pts, self._jaw_joint = self._read_tool_points(stage, robot_path)
+        self._link_pts = [(i, _box_points(c, h, 5)) for i, c, h in cm.link_boxes if i >= 1]
+        z, a = torch.meshgrid(torch.linspace(VIAL_BOTTOM_Z, VIAL_TOP_Z, 7, dtype=D),
+                              torch.linspace(0, 2 * math.pi, 9, dtype=D)[:-1], indexing="ij")
+        ring = torch.stack([VIAL_RADIUS * torch.cos(a), VIAL_RADIUS * torch.sin(a), z], -1).reshape(-1, 3)
+        caps = torch.tensor([[0.0, 0.0, VIAL_BOTTOM_Z], [0.0, 0.0, VIAL_TOP_Z]], dtype=D)
+        self._vial_pts = torch.cat([ring, caps])
+        rack_lo = torch.tensor([0.0, 0.0, RACK_BOTTOM_Z], dtype=D)
+        rack_hi = torch.tensor([RACK_SIZE, RACK_SIZE, RACK_TOP_Z], dtype=D)
+        self._rack_box = ((rack_hi + rack_lo) / 2, (rack_hi - rack_lo) / 2)
         self.q_home = self._safe_home(self._t(self.robot.data.default_joint_pos)[self.env_id, :5].to(D).cpu())
         self.reset()
+
+    @staticmethod
+    def _read_tool_points(stage, robot_path, slices=4, spacing=0.012):
+        """Points on the gripper's colliders (gripper frame) and the moving jaw's (jaw frame), and the jaw joint
+        (localPos0/Rot0 in the gripper frame, localPos1/Rot1 in the jaw frame, as 4x4s). Each collider mesh is
+        cut into ``slices`` along its longest side; each slice's box is sampled every ``spacing`` metres."""
+        import numpy as np
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        t = Usd.TimeCode.Default()
+
+        def body_points(body):
+            bprim = stage.GetPrimAtPath(f"{robot_path}/{body}")
+            to_body = np.array(UsdGeom.Xformable(bprim).ComputeLocalToWorldTransform(t).GetInverse())
+            out = []
+            for p in Usd.PrimRange(stage.GetPrimAtPath(f"{robot_path}/{body}/collisions"), Usd.TraverseInstanceProxies()):
+                if not p.IsA(UsdGeom.Mesh):
+                    continue
+                v = np.array(UsdGeom.Mesh(p).GetPointsAttr().Get(), dtype=np.float64)
+                if len(v) == 0:
+                    continue
+                M = np.array(UsdGeom.Xformable(p).ComputeLocalToWorldTransform(t)) @ to_body  # row-vector convention
+                v = np.c_[v, np.ones(len(v))] @ M
+                v = torch.tensor(v[:, :3], dtype=D)
+                lo, hi = v.min(0).values, v.max(0).values
+                ax = int(torch.argmax(hi - lo))
+                edges = torch.linspace(float(lo[ax]), float(hi[ax]), slices + 1, dtype=D)
+                for k in range(slices):
+                    s = v[(v[:, ax] >= edges[k] - 1e-9) & (v[:, ax] <= edges[k + 1] + 1e-9)]
+                    if len(s) == 0:
+                        continue
+                    blo, bhi = s.min(0).values, s.max(0).values
+                    blo[ax], bhi[ax] = edges[k], edges[k + 1]
+                    n = [max(2, int(math.ceil(float(bhi[i] - blo[i]) / spacing)) + 1) for i in range(3)]
+                    g = torch.meshgrid(*[torch.linspace(float(blo[i]), float(bhi[i]), n[i], dtype=D) for i in range(3)],
+                                       indexing="ij")
+                    out.append(torch.stack(g, -1).reshape(-1, 3))
+            return torch.cat(out)
+
+        def xf(pos, rot):  # as SO101Kinematics.from_stage reads the arm joints
+            return pose_to_T(torch.tensor([list(pos)], dtype=D), torch.tensor([[*rot.GetImaginary(), rot.GetReal()]], dtype=D))[0]
+
+        jaw = next(UsdPhysics.RevoluteJoint(p) for p in Usd.PrimRange(stage.GetPrimAtPath(robot_path), Usd.TraverseInstanceProxies())
+                   if p.IsA(UsdPhysics.RevoluteJoint) and p.GetName() == "Jaw")
+        if jaw.GetAxisAttr().Get() != "Z":
+            raise ValueError("Jaw: expected a z-axis revolute joint")
+        joint = (xf(jaw.GetLocalPos0Attr().Get(), jaw.GetLocalRot0Attr().Get()),
+                 xf(jaw.GetLocalPos1Attr().Get(), jaw.GetLocalRot1Attr().Get()))
+        return body_points("gripper"), body_points("jaw"), joint
+
+    def _jaw_T(self, jaw: float) -> torch.Tensor:
+        """The moving jaw's body frame in the gripper frame at jaw angle ``jaw``."""
+        c, s = math.cos(jaw), math.sin(jaw)
+        Rz = torch.tensor([[c, -s, 0, 0], [s, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=D)
+        T0, T1 = self._jaw_joint
+        return T0 @ Rz @ torch.linalg.inv(T1)
 
     def _safe_home(self, q_default):
         """The env's default pose, or the closest variant of it whose tool clears the arm."""
@@ -220,6 +304,13 @@ class VialPickPlaceController:
         # ("start", vial) when a vial's first attempt begins, ("success", vial) once it is placed,
         # ("discard", vial, reason) when it is given up on after an attempt. Retries stay in the episode.
         self.events: list[tuple] = []
+        self._episode: str | None = None  # vial whose episode is open (between its "start" and "success"/"discard")
+        self._rack_ref: torch.Tensor | None = None  # rack pose when that episode started
+        self.rack_hits = 0  # episodes discarded because the rack moved
+        self.max_rack_shift = (0.0, 0.0)  # largest rack shift (m, deg) seen during an open episode
+        self._episode_shift = (0.0, 0.0)  # the same, for the open episode
+        self._held: str | None = None  # vial in the hand, carried along in the scene checks
+        self._inserting = False  # the rack monitor ignores the insert's own small drift (descent to lift-off)
         self.bad_slots: dict[str, set] = {}
         self._deferred: set[str] = set()  # vials that found no regrasp spot; retried after another vial is placed
         self._fail_kind: str | None = None
@@ -248,6 +339,8 @@ class VialPickPlaceController:
             self.q_cmd, self.jaw_cmd = q_plan.clone(), jaw
         except StopIteration:
             self.done = True
+        if self._episode is not None and not self._inserting and self._steps % 3 == 0:
+            self._check_rack()
         # integral sag compensation on the arm joints
         self.bias = (self.bias + self.cfg.integral_gain * (self.q_cmd - q_meas)).clamp(
             -self.cfg.integral_limit, self.cfg.integral_limit
@@ -266,6 +359,32 @@ class VialPickPlaceController:
         action[0, :5] = q_out.to(action.dtype).to(self.device)
         action[0, 5] = self.jaw_cmd
         return action
+
+    # ------------------------------------------------------------------ episode boundaries and the rack monitor
+    def _event(self, kind, name, reason=None):
+        """Emit a recording event and track the open episode (see ``reset``)."""
+        if kind == "start":
+            self._episode, self._rack_ref, self._episode_shift = name, self._rack_T(), (0.0, 0.0)
+        elif self._episode == name:
+            self._episode = None
+            self._log(f"{name}: episode {kind}, the rack moved at most {self._episode_shift[0]*1000:.1f} mm / "
+                      f"{self._episode_shift[1]:.1f} deg")
+        self.events.append((kind, name) if reason is None else (kind, name, reason))
+
+    def _check_rack(self):
+        """Discard the open episode once the rack has moved since it started (or since the last insert, whose own
+        small drift is allowed): only the arm or a carried vial can push it, and a dataset must not teach that."""
+        R, R0 = self._rack_T(), self._rack_ref
+        shift = float((R[:2, 3] - R0[:2, 3]).norm())
+        turn = math.degrees(math.acos(max(-1.0, min(1.0, (float(torch.trace(R0[:3, :3].T @ R[:3, :3])) - 1) / 2))))
+        self.max_rack_shift = (max(self.max_rack_shift[0], shift), max(self.max_rack_shift[1], turn))
+        self._episode_shift = (max(self._episode_shift[0], shift), max(self._episode_shift[1], turn))
+        if shift > self.cfg.rack_moved_tol or turn > self.cfg.rack_turned_tol_deg:
+            name = self._episode
+            self.rack_hits += 1
+            self._log(f"{name}: the rack moved {shift*1000:.1f} mm / {turn:.1f} deg during {self._stage}, "
+                      f"after: {self._last_log}; discarding the episode")
+            self._event("discard", name, f"the rack moved {shift*1000:.1f} mm / {turn:.1f} deg")
 
     # ------------------------------------------------------------------ IK helpers
     def _seeds(self, target_w: torch.Tensor) -> torch.Tensor:
@@ -319,30 +438,199 @@ class VialPickPlaceController:
                     return via, d
         return best[1], best[0]
 
+    # ------------------------------------------------------------------ arm vs. rack and vials
+    def _scene(self, jaws=()):
+        """Obstacles for the joint-space moves, from the live poses: the rack's collider box and every vial
+        but the held one (axis segment + radius; vials standing in the rack stick out above it). ``jaws``: the
+        jaw angles the move goes through (the jaw is checked at each)."""
+        vials = {}
+        for n in self.vial_names:
+            if n != self._held:
+                V = self._vial_T(n)
+                vials[n] = (V[:3, 3] + V[:3, 2] * VIAL_BOTTOM_Z, V[:3, 3] + V[:3, 2] * VIAL_TOP_Z)
+        held_H = None
+        if self._held is not None:  # the vial in the gripper frame, as measured now
+            held_H = torch.linalg.inv(self._gripper_T()) @ self._vial_T(self._held)
+        jaws = sorted(set(round(float(j), 3) for j in jaws)) or [round(float(self.jaw_cmd), 3)]
+        return {"rack": self._rack_T(), "vials": vials, "held_H": held_H, "jaw_T": [self._jaw_T(j) for j in jaws]}
+
+    def _scene_sd(self, qs, scene):
+        """Signed distances (N, P, K) from the moving points to the K obstacles, with part and obstacle names."""
+        N = qs.shape[0]
+        frames, _, _ = self.kin.forward(qs, self._base_T().expand(N, 4, 4))
+        G = frames[:, -1]
+
+        def place(pts, T):  # (P, 3) local -> (N, P, 3) world
+            return pts @ T[:, :3, :3].transpose(1, 2) + T[:, None, :3, 3]
+
+        link_names = {1: "upper arm", 2: "forearm"}
+        pts = [place(self._tool_pts, G)] + [place(self._jaw_pts, G @ J) for J in scene["jaw_T"]]
+        parts = ["gripper"] * len(self._tool_pts) + ["jaw"] * (len(self._jaw_pts) * len(scene["jaw_T"]))
+        pts += [place(p, frames[:, i]) for i, p in self._link_pts]
+        parts += [link_names.get(i, f"link {i}") for i, p in self._link_pts for _ in p]
+        if scene["held_H"] is not None:
+            pts.append(place(self._vial_pts, G @ scene["held_H"]))
+            parts += [f"held {self._held}"] * len(self._vial_pts)
+        P = torch.cat(pts, 1)
+        R = scene["rack"]
+        sds = [_box_sdf((P - R[:3, 3]) @ R[:3, :3], *self._rack_box)]
+        for a, b in scene["vials"].values():
+            ab = b - a
+            t = (((P - a) @ ab) / (ab @ ab)).clamp(0, 1)
+            sds.append((P - (a + t[..., None] * ab)).norm(dim=-1) - VIAL_RADIUS)
+        return torch.stack(sds, -1), parts, ["rack"] + list(scene["vials"])
+
+    def _scene_depth(self, qs, scene) -> torch.Tensor:
+        """(N,) deepest reach of the tool, jaw, upper arm, forearm and held vial into ``cfg.scene_margin`` around
+        the rack and the vials (0: clear; more than the margin: touching)."""
+        sd, _, _ = self._scene_sd(qs, scene)
+        return (self.cfg.scene_margin - sd.amin(-1)).clamp_min(0).amax(1)
+
+    @staticmethod
+    def _dense(q0, legs, step=0.02):
+        """The joint-space polyline q0 -> every waypoint of every leg, sampled every ``step`` rad (~1 deg) of the
+        fastest joint."""
+        qs, start = [q0[None]], q0
+        for wp in (w for leg in legs for w in leg):
+            n = max(2, int(float((wp - start).abs().max()) / step) + 1)
+            qs.append(start[None] + (wp - start)[None] * torch.linspace(0, 1, n, dtype=D)[1:, None])
+            start = wp
+        return torch.cat(qs)
+
+    def _scene_report(self, q0, legs, scene) -> str:
+        """Where a route comes closest to the scene: which part, which obstacle, how close, how far along."""
+        dense = self._dense(q0, legs)
+        sd, parts, obstacles = self._scene_sd(dense, scene)
+        flat = int(torch.argmin(sd))
+        n, rest = divmod(flat, sd.shape[1] * sd.shape[2])
+        p, k = divmod(rest, sd.shape[2])
+        return (f"{parts[p]} {float(sd[n, p, k])*1000:.0f} mm from the {obstacles[k]} at {100*n/(len(dense)-1):.0f}% "
+                f"(ends {float(sd[0].min())*1000:.0f} / {float(sd[-1].min())*1000:.0f} mm)")
+
+    def _route_depth(self, q0, legs, scene):
+        """Deepest self-collision and scene depth along the route."""
+        qs = self._dense(q0, legs)
+        self_d = float(self.kin.collision_depth(qs, self._base_T().expand(len(qs), 4, 4)).max())
+        scene_d = float(self._scene_depth(qs, scene).max()) if scene is not None else 0.0
+        return self_d, scene_d
+
+    def _tcp_z(self, q) -> float:
+        G = self.kin.gripper_pose(q[None], self._base_T())[0]
+        return float((G[:3, :3] @ self.kin.tcp_g + G[:3, 3])[2])
+
+    def _ladder(self, q, z, step=0.02):
+        """Poses moving the TCP of ``q`` straight up (or down) to height ``z``, one every ``step`` metres (the last
+        at ``z``), so the joint-space polyline through them stays on the vertical line. The gripper keeps its
+        orientation where it can; near a joint limit (e.g. the wrist on a straight-down pre-grasp) it may turn a
+        little, the position may not. None if a rung is out of reach."""
+        base = self._base_T()
+        G = self.kin.gripper_pose(q[None], base)[0]
+        p0 = G[:3, :3] @ self.kin.tcp_g + G[:3, 3]
+        axes = [AxisTarget(torch.tensor([0, 0, 1.0], dtype=D), G[:3, 2], 0.005),
+                AxisTarget(torch.tensor([0, 1.0, 0], dtype=D), G[:3, 1], 0.005)]
+        n = max(1, int(math.ceil(abs(z - float(p0[2])) / step)))
+        rungs, qr = [], q
+        for k in range(1, n + 1):
+            target = p0.clone()
+            target[2] = float(p0[2]) + (z - float(p0[2])) * k / n
+            r = self.kin.solve(qr[None].clone(), base, self.kin.tcp_g, target, axes, iters=40)
+            if not (float(r.pos_err[0]) < 1.5e-3 and float(r.collision[0]) < SELF_COLLISION_TOL):
+                return None
+            qr = r.q[0]
+            rungs.append(qr)
+        return rungs
+
+    def _plan_route(self, q0, q_goal, jaws=()):
+        """Legs from q0 to q_goal (each a list of waypoints run as one smooth motion; the last one ends at q_goal).
+        The straight joint-space move if it neither clips the arm nor gets closer to the rack and vials than its
+        ends already are, else a detour at the lowest height that works: straight up, then over; over, then straight
+        down; or up, over and down. The old raised pose is the fallback for self-collisions. Every candidate is
+        checked as the joint-space polyline that will run."""
+        scene = self._scene(jaws) if self.cfg.avoid_scene else None
+        # a move may start (e.g. the env's reset pose) or end (e.g. close to the vial to pick) near something,
+        # as long as it gets no deeper in between
+        self_ok = float(self.kin.collision_depth(q0[None], self._base_T())[0]) + SELF_COLLISION_TOL
+        scene_ok = (float(self._scene_depth(torch.stack([q0, q_goal]), scene).max()) + SCENE_TOL
+                    if scene is not None else math.inf)
+
+        def clear(legs):
+            s, e = self._route_depth(q0, legs, scene)
+            return s <= self_ok and e <= scene_ok, max(s - self_ok, e - scene_ok)
+
+        direct = [[q_goal]]
+        ok, worst = clear(direct)
+        if ok:
+            return direct
+        self_hit = self._route_depth(q0, direct, None)[0] > self_ok
+        best = (worst, direct)
+        if scene is not None:
+            # heights above the lower end first (the higher one may be a tall pose such as the reset pose, with
+            # nothing reachable above it), then above the higher end; an end already above the height needs no
+            # straight leg
+            z0, zg = self._tcp_z(q0), self._tcp_z(q_goal)
+            heights = sorted({round(min(z0, zg) + dz, 3) for dz in DETOUR_DZ} | {round(max(z0, zg) + dz, 3) for dz in DETOUR_DZ[:2]})
+            for z in heights:
+                up = [] if z <= z0 + 0.005 else self._ladder(q0, z)
+                down = [] if z <= zg + 0.005 else self._ladder(q_goal, z)
+                candidates = []
+                if up:  # straight up, then over
+                    candidates.append(([up, [q_goal]], "up, then over"))
+                if down:  # over, then straight down
+                    top, desc = down[-1], list(reversed(down[:-1])) + [q_goal]
+                    candidates.append(([[top], desc], "over, then down"))
+                    if up:
+                        candidates.append(([up, [top], desc], "up, over, down"))
+                for legs, how in candidates:
+                    ok, worst = clear(legs)
+                    if ok:
+                        self._log(f"joint move would pass {'through the arm' if self_hit else 'too close to the rack/vials'}"
+                                  f", going {how} at {z*100:.0f} cm tool height")
+                        return legs
+                    best = min(best, (worst, legs), key=lambda b: b[0])
+        if self_hit:
+            via, _ = self._via_pose(q0, q_goal)
+            legs = [[via], [q_goal]]
+            ok, worst = clear(legs)
+            if ok:
+                self._log("joint move would clip the arm, going via a raised pose")
+                return legs
+            best = min(best, (worst, legs), key=lambda b: b[0])
+        where = f"; closest: {self._scene_report(q0, best[1], scene)}" if scene is not None else ""
+        self._log(f"warning: no clear joint-space route ({best[0]*1000:.1f} mm too close at best{where}), "
+                  f"after: {self._last_log}")
+        return best[1]
+
     def _move_joints(self, q_goal, duration_s, jaw=None, jaw_goal=None):
-        self._stage = "joint move" if jaw_goal is None or (q_goal - self.q_cmd).abs().max() > 1e-6 else "jaw move"
+        moving = (q_goal - self.q_cmd).abs().max() > 1e-6
+        self._stage = "joint move" if jaw_goal is None or moving else "jaw move"
         q0 = self.q_cmd.clone()
         j0 = self.jaw_cmd if jaw is None else jaw
         j1 = j0 if jaw_goal is None else jaw_goal
-        waypoints = [q_goal]
-        # a move may start in collision (e.g. the env's reset pose) as long as it doesn't go deeper
-        start_depth = float(self.kin.collision_depth(q0[None], self._base_T())[0])
-        if (q_goal - q0).abs().max() > 1e-6 and self._path_depth(q0, q_goal) > start_depth + SELF_COLLISION_TOL:
-            via, d = self._via_pose(q0, q_goal)
-            self._log(f"joint move would clip the arm, going via a raised pose (path clearance {'ok' if d < SELF_COLLISION_TOL else f'{d*1000:.1f} mm deep'})")
-            waypoints = [via, q_goal]
-        n = max(1, int(duration_s / self.env.step_dt / len(waypoints)))
-        start = q0
-        for k, wp in enumerate(waypoints):
+        legs = self._plan_route(q0, q_goal, (j0, j1)) if moving else [[q_goal]]
+        # each leg is one smooth motion along its polyline; a detour gets 0.5 s more per extra leg, shared out by
+        # how far each leg's joints turn (at least 0.4 s per leg)
+        polys, lengths, start = [], [], q0
+        for leg in legs:
+            pts = torch.stack([start] + leg)
+            seg = (pts[1:] - pts[:-1]).abs().amax(1).clamp_min(1e-6)
+            polys.append((pts, torch.cat([torch.zeros(1, dtype=D), seg.cumsum(0)])))
+            lengths.append(float(seg.sum()))
+            start = leg[-1]
+        total = duration_s + 0.5 * (len(legs) - 1)
+        steps = [max(1, int(max(0.4 if len(legs) > 1 else 0.0, total * l / sum(lengths)) / self.env.step_dt))
+                 for l in lengths]
+        done, n_all = 0, sum(steps)
+        for (pts, cum), n in zip(polys, steps):
             for i in range(1, n + 1):
-                s = _smooth(i / n)
-                frac = (k + i / n) / len(waypoints)
-                yield start + (wp - start) * s, j0 + (j1 - j0) * frac
-            start = wp
+                s = _smooth(i / n) * float(cum[-1])
+                k = min(int(torch.searchsorted(cum, torch.tensor([s], dtype=D), right=True)) - 1, len(pts) - 2)
+                f = (s - float(cum[k])) / float(cum[k + 1] - cum[k])
+                yield pts[k] + (pts[k + 1] - pts[k]) * min(max(f, 0.0), 1.0), j0 + (j1 - j0) * (done + i) / n_all
+            done += n
 
-    def _move_cart(self, point_g, target_fn, axes_fn, duration_s, jaw=None):
+    def _move_cart(self, point_g, target_fn, axes_fn, duration_s, jaw=None, label="cartesian move"):
         """Straight-line task-space move. target_fn(s)/axes_fn(s) give the target at s in [0, 1]."""
-        self._stage = "cartesian move"
+        self._stage = label
         n = max(1, int(duration_s / self.env.step_dt))
         q = self.q_cmd.clone()
         jaw = self.jaw_cmd if jaw is None else jaw
@@ -440,17 +728,17 @@ class VialPickPlaceController:
             if state != "lying":
                 self._skip(name, f"not lying on the table ({state}), the planner only picks lying vials")
                 if self.attempts.get(name):
-                    self.events.append(("discard", name, f"not lying on the table ({state})"))
+                    self._event("discard", name, f"not lying on the table ({state})")
                 continue
             slot = self._choose_slot(exclude=self.bad_slots.get(name, set()))
             if slot is None:
                 self._skip(name, "no free slot reachable with this vial")
                 if self.attempts.get(name):
-                    self.events.append(("discard", name, "no free slot reachable"))
+                    self._event("discard", name, "no free slot reachable")
                 continue
             self.attempts[name] = self.attempts.get(name, 0) + 1
             if self.attempts[name] == 1:
-                self.events.append(("start", name))
+                self._event("start", name)
             self._log(f"next: {name} -> slot {slot} (attempt {self.attempts[name]}/{self.cfg.max_attempts})")
             self._fail_kind = None
             self._attempt_steps, self._in_attempt = 0, True
@@ -464,7 +752,7 @@ class VialPickPlaceController:
                 self._in_attempt = False
             if ok or self._in_rack(name):
                 self.placed.append(name)
-                self.events.append(("success", name))
+                self._event("success", name)
                 self._deferred.clear()  # the table has changed, spots may be free now
                 continue
             self.reserved_slots.discard(slot)
@@ -475,7 +763,7 @@ class VialPickPlaceController:
                 # in a new episode (its episode so far is dropped, so it doesn't contain the other vials' moves)
                 self._deferred.add(name)
                 self.attempts.pop(name)
-                self.events.append(("discard", name, "postponed: no free regrasp spot until another vial is moved"))
+                self._event("discard", name, "postponed: no free regrasp spot until another vial is moved")
                 self._log(f"{name}: no free regrasp spot, trying the other vials first")
                 continue
             if self._fail_kind != "no_regrasp_spot":  # that one fails before the arm moves
@@ -483,22 +771,25 @@ class VialPickPlaceController:
             if self._fail_kind in ("out_of_reach", "no_regrasp_spot"):  # a retry would fail the same way
                 reason = "out of reach" if self._fail_kind == "out_of_reach" else "no free regrasp spot"
                 self._skip(name, reason)
-                self.events.append(("discard", name, reason))
+                self._event("discard", name, reason)
             elif self.attempts[name] >= self.cfg.max_attempts:
                 self._skip(name, f"still not placed after {self.attempts[name]} attempts")
-                self.events.append(("discard", name, f"not placed after {self.attempts[name]} attempts"))
+                self._event("discard", name, f"not placed after {self.attempts[name]} attempts")
             else:
                 self._log(f"{name}: attempt failed, retrying")
                 self._retry = name
         skipped = ", ".join(f"{n} ({r})" for n, r in self.skipped.items()) or "none"
         self._log(f"finished: placed={self.placed} skipped={skipped}, "
-                  f"deepest tool-into-arm penetration (model) {self.max_self_penetration*1000:.1f} mm")
+                  f"deepest tool-into-arm penetration (model) {self.max_self_penetration*1000:.1f} mm, "
+                  f"rack moved at most {self.max_rack_shift[0]*1000:.1f} mm / {self.max_rack_shift[1]:.1f} deg "
+                  f"during an episode, {self.rack_hits} episode(s) discarded for it")
         yield from self._move_joints(self.q_home, 1.5, jaw_goal=JAW_CLOSED)
         yield from self._hold(30)
 
     def _recover(self):
         """After a failed attempt: let go, back off upwards, and return home."""
         yield from self._move_joints(self.q_cmd, 0.4, jaw_goal=JAW_OPEN)
+        self._held = None
         G = self._gripper_T()
         p0 = (G[:3, :3] @ self.kin.tcp_g + G[:3, 3]).clone()
         p1 = p0 + UP * 0.06
@@ -582,6 +873,7 @@ class VialPickPlaceController:
             yield from self._move_cart(self.kin.tcp_g, lambda s: p0 + (p1 - p0) * s, lambda s: axes, 1.0)
             yield from self._hold(10)
             if self._is_held(name):
+                self._held = name
                 self._log(f"{name}: grasped straight down at s={s*1000:.0f} mm")
                 return True
             self._log(f"{name}: grasp failed (attempt {attempt + 1})")
@@ -643,6 +935,7 @@ class VialPickPlaceController:
         if not self._is_held(name):
             self._log(f"{name}: tilted grasp failed")
             return False
+        self._held = name
 
         # put it down at a free spot, lying radially, cap outwards
         H = torch.linalg.inv(self._gripper_T()) @ self._vial_T(name)
@@ -663,6 +956,7 @@ class VialPickPlaceController:
         yield from self._move_cart(centre_g, lambda s: above + (put - above) * s, lambda s: put_axes, 0.8)
         yield from self._wait_settled(30)
         yield from self._move_joints(self.q_cmd, 0.4, jaw_goal=JAW_WIDE)
+        self._held = None
         yield from self._hold(15)
         # back off along the approach, then up
         G = self._gripper_T()
@@ -792,20 +1086,31 @@ class VialPickPlaceController:
         start = target + corr
         end = start.clone()
         end[2] = top - depth
-        yield from self._move_cart(bottom_g, lambda s: start + (end - start) * s, lambda s: up_axes, 1.2)
-        yield from self._wait_settled(30)
-        yield from self._move_joints(self.q_cmd, 0.4, jaw_goal=JAW_OPEN)
-        yield from self._hold(20)
-        # back the gripper out horizontally, then up
-        G = self._gripper_T()
-        app = -G[:3, 2]
-        app_h = _unit(torch.tensor([app[0], app[1], 0.0], dtype=D))
-        p0 = (G[:3, :3] @ self.kin.tcp_g + G[:3, 3]).clone()
-        p1 = p0 - app_h * 0.05
-        p2 = p1 + UP * 0.05
-        keep = [AxisTarget(torch.tensor([0, 0, -1.0], dtype=D), app, 0.15)]
-        yield from self._move_cart(self.kin.tcp_g, lambda s: p0 + (p1 - p0) * s, lambda s: keep, 0.7)
-        yield from self._move_cart(self.kin.tcp_g, lambda s: p1 + (p2 - p1) * s, lambda s: keep, 0.5)
+        # the vial is a tight fit in the slot, so pushing it in and backing the gripper out can nudge the rack a
+        # little; the rack monitor ignores that and measures from where the rack ends up
+        self._inserting = True
+        try:
+            yield from self._move_cart(bottom_g, lambda s: start + (end - start) * s, lambda s: up_axes, 1.2, label="insert descent")
+            yield from self._wait_settled(30)
+            yield from self._move_joints(self.q_cmd, 0.4, jaw_goal=JAW_OPEN)
+            self._held = None
+            yield from self._hold(20)
+            # back the gripper out horizontally, then up
+            G = self._gripper_T()
+            app = -G[:3, 2]
+            app_h = _unit(torch.tensor([app[0], app[1], 0.0], dtype=D))
+            p0 = (G[:3, :3] @ self.kin.tcp_g + G[:3, 3]).clone()
+            p1 = p0 - app_h * 0.05
+            p2 = p1 + UP * 0.05
+            keep = [AxisTarget(torch.tensor([0, 0, -1.0], dtype=D), app, 0.15)]
+            yield from self._move_cart(self.kin.tcp_g, lambda s: p0 + (p1 - p0) * s, lambda s: keep, 0.7, label="insert back-out")
+            yield from self._move_cart(self.kin.tcp_g, lambda s: p1 + (p2 - p1) * s, lambda s: keep, 0.5, label="insert lift-off")
+        except BaseException:  # attempt timeout, or the scene was reset
+            self._inserting = False
+            raise
+        self._inserting = False
+        if self._episode is not None:
+            self._rack_ref = self._rack_T()
         yield from self._hold(30)
         placed = self._in_rack(name)
         self._log(f"{name}: {'placed' if placed else 'NOT placed'} in slot {slot}")
