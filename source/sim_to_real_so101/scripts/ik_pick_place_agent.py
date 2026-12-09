@@ -13,6 +13,10 @@ episodes into the same dataset; every env resets on its own as soon as its scene
     python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 50 --num_envs 4 \\
         --repo_id local/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
 
+--label_mode phase labels the regrasp part of an episode (tilted pick and set-down, when the vial can't be
+picked straight down) with --reorient_task, and the rest with --task_name. The default, single, stores
+--task_name with every frame. scripts/relabel_dataset.py applies the same labels to an existing dataset.
+
 Look for "[PICKPLACE]" (controller) and "[RACK]" (the task's own success check) in the log.
 See docs/ik-pick-place.md for how it works.
 """
@@ -63,7 +67,13 @@ parser.add_argument("--report_s", type=float, default=60.0, help="Print a throug
 parser.add_argument("--frames_every", type=int, default=15, help="Save every N-th frame.")
 parser.add_argument("--repo_id", type=str, default=None, help="Dataset repo id (recording needs repo_id, repo_root and task_name).")
 parser.add_argument("--repo_root", type=str, default=None, help="Dataset folder (appended to if it exists).")
-parser.add_argument("--task_name", type=str, default=None, help="Task string stored with every frame.")
+parser.add_argument("--task_name", type=str, default=None,
+                    help="Task string stored with every frame (with --label_mode phase: with the non-regrasp frames).")
+parser.add_argument("--label_mode", choices=["single", "phase"], default="single",
+                    help="single: --task_name for the whole episode. phase: the regrasp part of an episode gets "
+                         "--reorient_task, the straight-down pick and insert --task_name.")
+parser.add_argument("--reorient_task", type=str, default="Reorient the vial",
+                    help="Task string of the regrasp frames with --label_mode phase.")
 parser.add_argument("--record_fps", type=int, default=30, help="Dataset fps; env steps are subsampled to it.")
 parser.add_argument("--record_buffer_s", type=float, default=120.0,
                     help="Longest episode buffered per env, in seconds (CPU RAM: ~1.6 MB per frame for the two cameras). "
@@ -189,13 +199,14 @@ class VialEpisodeRecorder:
     """Records one LeRobot episode per vial, for every parallel env, into one dataset.
 
     Each env buffers its current episode in CPU RAM. ("start", vial) opens an episode, ("success", vial)
-    hands it to the dataset writer and ("discard", vial, reason) drops it. Frames are the env's
+    hands it to the dataset writer and ("discard", vial, reason) drops it; ("phase", vial, phase) sets the
+    task string of the following frames when ``phase_tasks`` is given (--label_mode phase). Frames are the env's
     observations and the joint targets sent to the sim, converted to the leader-arm units the teleop
     datasets use, subsampled from the env rate to ``fps``. One LeRobotRecorder is used only as the
     dataset writer (its background thread encodes and saves the queued episodes).
     """
 
-    def __init__(self, env, repo_id, repo_root, task_name, fps, buffer_s, target=None):
+    def __init__(self, env, repo_id, repo_root, task_name, fps, buffer_s, target=None, phase_tasks=None):
         from sim_to_real_so101.utils.lerobot_interface import LeRobotSO101Interface
         from sim_to_real_so101.utils.lerobot_recorder import LeRobotRecorder
 
@@ -211,6 +222,8 @@ class VialEpisodeRecorder:
                                       device="cpu", cameras=cameras, show_progress=False)
         self.writer.init_dataset()
         self.fps = fps
+        # with --label_mode phase: task string per controller phase ("place", "reorient"); None: task_name throughout
+        self.phase_tasks = phase_tasks
         self.stride = max(1, round(1.0 / (fps * u.step_dt)))
         # with --camera_hz only every render_interval-th physics step renders: capture exactly those steps
         self.render_every = u.cfg.sim.render_interval // u.cfg.decimation
@@ -222,6 +235,7 @@ class VialEpisodeRecorder:
         self.frames = [None] * n  # per env: dict of lists
         self.first = [0] * n
         self.overflow = [False] * n
+        self.phase = ["place"] * n  # controller phase of each env's open episode (see VialPickPlaceController.reset)
         self.queued = 0
         self.saved_frames = 0
         self.target = target  # stop after this many saved episodes (None: no limit)
@@ -242,9 +256,11 @@ class VialEpisodeRecorder:
             if kind == "start":
                 if self.active[i] is not None:
                     self._drop(i, "a new episode started before it ended")
-                self.active[i], self.first[i], self.overflow[i] = vial, step, False
-                self.frames[i] = {"action": [], "state": [], **{c: [] for c in self.cameras}}
+                self.active[i], self.first[i], self.overflow[i], self.phase[i] = vial, step, False, "place"
+                self.frames[i] = {"action": [], "state": [], "task": [], **{c: [] for c in self.cameras}}
                 print(f"[RECORD{self._tag(i)}] episode started: {vial}", flush=True)
+            elif kind == "phase" and self.active[i] == vial:
+                self.phase[i] = ev[2]
             elif kind == "discard" and self.active[i] == vial:
                 self._drop(i, ev[2])
             elif kind == "success" and self.active[i] == vial:
@@ -257,17 +273,22 @@ class VialEpisodeRecorder:
                 elif n == 0:
                     self._drop(i, "no frames")
                 else:
-                    self.writer.episode_queue.put({
+                    episode = {
                         "action_buffers": np.stack(f["action"]),
                         "observation_buffer_tensor": np.stack(f["state"]),
                         "rgb_buffer_tensors": {c: np.stack(f[c]) for c in self.cameras},
                         "total_frames": n,
-                    })
+                    }
+                    if self.phase_tasks is not None:
+                        episode["tasks"] = [self.phase_tasks[p] for p in f["task"]]
+                    self.writer.episode_queue.put(episode)
                     self.queued += 1
                     self.saved_frames += n
                     progress = f"{self.queued}/{self.target}" if self.target else f"{self.queued}"
-                    print(f"[RECORD{self._tag(i)}] episode saved: {vial}, {n} frames ({n / self.fps:.1f} s) [{progress}]",
-                          flush=True)
+                    n_re = f["task"].count("reorient")
+                    labels = f", {n_re} reorient frames" if self.phase_tasks is not None and n_re else ""
+                    print(f"[RECORD{self._tag(i)}] episode saved: {vial}, {n} frames ({n / self.fps:.1f} s){labels} "
+                          f"[{progress}]", flush=True)
                     self.active[i], self.frames[i] = None, None
 
     def capture(self, env, obs, actions, step):
@@ -293,6 +314,7 @@ class VialEpisodeRecorder:
                 continue
             f["action"].append(act[k])
             f["state"].append(state[k])
+            f["task"].append(self.phase[i])
             for c in self.cameras:
                 f[c].append(rgb[c][k])
 
@@ -359,8 +381,14 @@ def main():
     if any([args_cli.repo_id, args_cli.repo_root, args_cli.task_name]):
         if not all([args_cli.repo_id, args_cli.repo_root, args_cli.task_name]):
             raise SystemExit("[ERROR]: recording needs --repo_id, --repo_root and --task_name")
+        phase_tasks = None
+        if args_cli.label_mode == "phase":
+            phase_tasks = {"place": args_cli.task_name, "reorient": args_cli.reorient_task}
+            print(f"[RECORD] phase labels: regrasp frames {args_cli.reorient_task!r}, the rest {args_cli.task_name!r}",
+                  flush=True)
         recorder = VialEpisodeRecorder(env, args_cli.repo_id, args_cli.repo_root, args_cli.task_name,
-                                       args_cli.record_fps, args_cli.record_buffer_s, target=args_cli.num_dataset_episodes)
+                                       args_cli.record_fps, args_cli.record_buffer_s, target=args_cli.num_dataset_episodes,
+                                       phase_tasks=phase_tasks)
 
     pp_cfg = PickPlaceCfg(max_attempts=args_cli.max_attempts, max_attempt_s=args_cli.max_attempt_s,
                           avoid_scene=not args_cli.no_scene_avoidance)

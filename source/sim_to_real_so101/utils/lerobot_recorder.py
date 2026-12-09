@@ -260,11 +260,11 @@ class LeRobotRecorder:
 
         self.current_frame += 1
 
-    def add_dataset_frame(self, action, observation, rgb_buffers, frame_index):
+    def add_dataset_frame(self, action, observation, rgb_buffers, frame_index, task=None):
         frame = {
             "action": action,
             "observation.state": observation,
-            "task": self.task_name,
+            "task": self.task_name if task is None else task,
         }
         for camera_name in self.cameras.keys():
             frame[f"observation.images.{camera_name}"] = rgb_buffers[camera_name]
@@ -343,6 +343,7 @@ class LeRobotRecorder:
                 rgb_buffer_tensors = episode["rgb_buffer_tensors"]
                 
                 total_frames = episode["total_frames"]
+                tasks = episode.get("tasks")  # optional per-frame task strings, else self.task_name
 
                 for frame_index in tqdm(range(total_frames), desc="Processing frames", unit="frame", disable=not self.show_progress):
                     rgb_buffers = {}
@@ -354,6 +355,7 @@ class LeRobotRecorder:
                         observation_buffer_tensor[frame_index],
                         rgb_buffers,
                         frame_index,
+                        task=None if tasks is None else tasks[frame_index],
                     )
 
                 # Save depth and RGB videos for each camera (once per episode, after processing all frames)

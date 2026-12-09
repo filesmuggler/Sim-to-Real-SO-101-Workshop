@@ -129,6 +129,24 @@ python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 5
   vial with a regrasp takes about 25 s.
 - **Clean exit.** Episodes are written on a background thread. The script waits for it before exiting, so let
   it print `[RECORD] N episode(s) written`.
+- **Task labels.** `--label_mode single` (the default) stores `--task_name` with every frame. With
+  `--label_mode phase`, the regrasp part of an episode (from the start of the tilted pick to the end of the
+  set-down) gets `--reorient_task` (default `"Reorient the vial"`). The straight-down pick and insert keep
+  `--task_name`. The instruction then changes partway through an episode that has a regrasp, so the policy
+  learns the two skills under separate instructions. The controller marks the boundaries with
+  `("phase", vial, "reorient" | "place")` events.
+- **Relabelling old datasets.** `scripts/relabel_dataset.py SRC DST [--mode phase|single]` writes a copy of a
+  v3.0 dataset with these labels. It needs only numpy, pandas and pyarrow, and leaves the videos untouched.
+  It finds the regrasp from the gripper action alone: only the regrasp set-down opens the jaw wide, to about
+  37.7 instead of 29.9. On `so101_vials_ik_v2_81ep`, it labelled 37 of 81 episodes, 13,423 frames. LeRobot
+  loads the copy with both tasks, and the boundary frame shows the vial set down with the gripper backing off.
+  If an earlier attempt in the same episode failed, that attempt stays labelled `--task` (the gripper action
+  can't tell whether it was a regrasp).
+- **Episode task order.** Each episode also lists its tasks in `meta/episodes`, and visualizers show that
+  list. LeRobot's writer stores the list in `set` order, so a phase-labelled recording can list "Put" before
+  "Reorient". After recording, `relabel_dataset.py datasets/<name> --mode order` fixes this in place. It
+  lists each episode's tasks in the order they first appear, rewrites only `meta/episodes`, and leaves the
+  per-frame labels unchanged. Add `--dry_run` to only report which episodes are out of order.
 
 The log shows each episode as `[RECORD] episode started / saved / discarded <vial>: <reason>`.
 

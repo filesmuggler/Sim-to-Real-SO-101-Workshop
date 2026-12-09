@@ -303,6 +303,8 @@ class VialPickPlaceController:
         # Per-vial episode boundaries for dataset recording, consumed by the caller after each step:
         # ("start", vial) when a vial's first attempt begins, ("success", vial) once it is placed,
         # ("discard", vial, reason) when it is given up on after an attempt. Retries stay in the episode.
+        # Inside an episode, ("phase", vial, "reorient") as the regrasp (tilted pick and set-down) begins and
+        # ("phase", vial, "place") as the straight-down pick and insert begins; the recorder can label them apart.
         self.events: list[tuple] = []
         self._episode: str | None = None  # vial whose episode is open (between its "start" and "success"/"discard")
         self._rack_ref: torch.Tensor | None = None  # rack pose when that episode started
@@ -365,6 +367,8 @@ class VialPickPlaceController:
         """Emit a recording event and track the open episode (see ``reset``)."""
         if kind == "start":
             self._episode, self._rack_ref, self._episode_shift = name, self._rack_T(), (0.0, 0.0)
+        elif kind == "phase":
+            pass  # within the open episode
         elif self._episode == name:
             self._episode = None
             self._log(f"{name}: episode {kind}, the rack moved at most {self._episode_shift[0]*1000:.1f} mm / "
@@ -838,10 +842,12 @@ class VialPickPlaceController:
         s = self._reachable_down_s(name)
         if s is None:
             self._log(f"{name}: straight-down grasp out of reach, regrasping")
+            self._event("phase", name, "reorient")
             ok = yield from self._regrasp(name)
             if not ok:
                 return False
             s = self.cfg.grasp_s
+        self._event("phase", name, "place")
         ok = yield from self._pick_down(name, s)
         if not ok:
             return False
