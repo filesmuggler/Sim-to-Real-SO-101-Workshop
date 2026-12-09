@@ -90,8 +90,6 @@ parser.add_argument("--instructions", choices=["fixed", "scene"], default="fixed
 parser.add_argument("--target_order", choices=["heuristic", "random"], default="heuristic",
                     help="Which vial to move next: heuristic (straight-down-pickable first, then the closest) or random "
                          "(uniform, seeded by --seed). Use random with --instructions scene.")
-parser.add_argument("--left_right", choices=["camera", "robot"], default="camera",
-                    help="With --instructions scene: 'from the left' as seen by the external camera, or from the robot.")
 parser.add_argument("--generic_prob", type=float, default=0.2,
                     help="With --instructions scene: share of episodes that say 'a vial' instead of naming the vial.")
 parser.add_argument("--record_fps", type=int, default=30, help="Dataset fps; env steps are subsampled to it.")
@@ -418,10 +416,10 @@ def main():
         from sim_to_real_so101.utils.vial_instructions import InstructionLabeler
         labeler = InstructionLabeler(mode=args_cli.label_mode, instructions=args_cli.instructions,
                                      task=args_cli.task_name, reorient_task=args_cli.reorient_task,
-                                     generic_prob=args_cli.generic_prob, left_right=args_cli.left_right,
+                                     generic_prob=args_cli.generic_prob,
                                      seed=args_cli.seed)
         print(f"[RECORD] labels: --label_mode {args_cli.label_mode}, --instructions {args_cli.instructions}"
-              + (f", left/right from the {args_cli.left_right}" if args_cli.instructions == "scene" else ""), flush=True)
+              + (", left/right from the robot's point of view" if args_cli.instructions == "scene" else ""), flush=True)
         if args_cli.instructions == "scene" and args_cli.target_order != "random":
             print("[WARNING]: --instructions scene with --target_order heuristic: the target follows from the layout, "
                   "so a policy can ignore the instruction; use --target_order random", flush=True)

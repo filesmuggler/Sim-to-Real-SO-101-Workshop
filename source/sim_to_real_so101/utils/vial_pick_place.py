@@ -745,7 +745,8 @@ class VialPickPlaceController:
         Per vial: cap colour, state (see _vial_state), ``image_x`` (its centre's horizontal position in
         cfg.label_camera's image as x/depth, + is right; None if behind the camera), ``table_xy`` (centre in the
         env frame, m: +x away from the robot over the table, +y the robot's left; the base link's own frame is
-        turned 90 deg from that), ``robot_dist`` (horizontal distance of its centre from the arm's yaw axis, m)
+        turned 90 deg from that), ``robot_dist`` (horizontal distance of its centre from the arm's yaw axis, m),
+        ``robot_bearing`` (its bearing around that axis, rad: 0 straight ahead (+x), + towards the robot's left)
         and ``regrasp`` (True if it can't be picked straight down, None unless it is lying)."""
         cam = self._camera_T()
         ya = self._yaw_axis()
@@ -765,6 +766,7 @@ class VialPickPlaceController:
             vials.append({"name": n, "cap": self._cap_color(n), "state": state, "image_x": image_x,
                           "table_xy": [round(float(pe[0]), 4), round(float(pe[1]), 4)],
                           "robot_dist": round(float((c[:2] - ya[:2]).norm()), 4),
+                          "robot_bearing": round(math.atan2(float(c[1] - ya[1]), float(c[0] - ya[0])), 4),
                           "regrasp": (self._reachable_down_s(n) is None) if state == "lying" else None})
         return {"target": target, "vials": vials, "in_rack": len(self.vial_names) - len(vials)}
 

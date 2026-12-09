@@ -140,14 +140,16 @@ python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 5
   the left in the rack". The controller takes a scene snapshot of the vials that aren't in the rack as each
   phase begins. A snapshot records each vial's cap colour, its centre's horizontal position in the external
   camera's image, its position on the table (env frame: +x away from the robot, +y the robot's left), its
-  distance from the arm's yaw axis, and whether a straight-down grasp reaches it.
+  distance and bearing from the arm's yaw axis, and whether a straight-down grasp reaches it.
   [utils/vial_instructions.py](../source/sim_to_real_so101/utils/vial_instructions.py) then picks a reference
   that is unambiguous in that scene:
   - **only:** "the vial", when it is the only vial left.
   - **color:** the cap colour, when no other vial has that colour.
-  - **ordinal:** first, second or third from the left or the right. Used only when neighbouring vials are at
-    least `0.05` apart in image x/depth. With `--left_right robot`, left and right are from the robot's point
-    of view instead. The camera faces the robot, so the robot's left is the image's right.
+  - **ordinal:** first, second or third from the left or the right, always from the robot's point of view.
+    Vials are ordered by their bearing around the arm's yaw axis, the robot's left being counter-clockwise.
+    Used only when neighbouring vials are at least 0.15 rad (about 9°) apart. The external camera faces the
+    robot, so in its image the robot's left is on the right. (Datasets recorded before 2026-12-09 counted
+    from the camera's image; `relabel_dataset.py SRC DST --mode scene` relabels them.)
   - **nearest:** "the vial nearest the robot", when it is at least 3 cm closer to the arm's yaw axis than
     any other vial.
   - **reorient:** "the vial that needs reorienting", when it is the only vial out of a straight-down

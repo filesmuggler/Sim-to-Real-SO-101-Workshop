@@ -2,7 +2,7 @@
 
 The IK controller (utils/vial_pick_place.py) emits a ``("phase", vial, "reorient" | "place", scene)`` event as each
 phase of a vial's episode begins; ``scene`` is its privileged snapshot of the vials off the rack (cap colour,
-position in the external camera's image and on the table (env frame), whether a straight-down grasp reaches it).
+position on the table, bearing and distance from the arm's yaw axis, whether a straight-down grasp reaches it).
 :class:`InstructionLabeler` turns those into the task string of each frame.
 
 ``mode``:
@@ -13,9 +13,10 @@ position in the external camera's image and on the table (env frame), whether a 
     ``scene``: the target vial is named by a reference that is unambiguous in that scene:
         - ``only``: "the vial" when it is the only vial off the rack;
         - ``color``: "the vial with the pink cap", when no other vial off the rack has that cap colour;
-        - ``ordinal``: "the second vial from the left" (or "... from the right"), when neighbouring vials are at
-          least ``min_gap`` apart (left/right as seen by the external camera, or from the robot with
-          ``left_right="robot"``);
+        - ``ordinal``: "the second vial from the left" (or "... from the right"), always from the robot's point of
+          view: vials are ordered by their bearing around the arm's yaw axis (the robot's left is
+          counter-clockwise, +y on the table), and neighbours must be at least ``min_gap_bearing`` apart. The
+          external camera faces the robot, so in its image the robot's left is on the right;
         - ``nearest``: "the vial nearest the robot", when it is at least ``min_gap_dist`` closer to the arm's yaw
           axis than any other vial (after a regrasp the vial lies close to the robot, so this one often stays
           valid when the others don't);
@@ -28,6 +29,7 @@ position in the external camera's image and on the table (env frame), whether a 
 
 from __future__ import annotations
 
+import math
 import random
 
 ORDINALS = ("first", "second", "third", "fourth", "fifth")
@@ -36,6 +38,16 @@ REF_TYPES = ("color", "ordinal", "nearest", "reorient")
 
 def _target(scene):
     return next(v for v in scene["vials"] if v["name"] == scene["target"])
+
+
+def robot_bearing(v) -> float | None:
+    """Bearing of a vial around the arm's yaw axis (rad, 0 straight ahead, + to the robot's left). Snapshots
+    recorded before ``robot_bearing`` existed use their table position (the yaw axis is at the env origin)."""
+    if v.get("robot_bearing") is not None:
+        return v["robot_bearing"]
+    if v.get("table_xy") is not None:
+        return math.atan2(v["table_xy"][1], v["table_xy"][0])
+    return None
 
 
 class EpisodeLabels:
@@ -87,21 +99,16 @@ class EpisodeLabels:
 
 class InstructionLabeler:
     def __init__(self, mode: str = "single", instructions: str = "fixed", task: str = "Put the vial in the rack",
-                 reorient_task: str = "Reorient the vial", generic_prob: float = 0.2, left_right: str = "camera",
-                 min_gap_image: float = 0.05, min_gap_robot: float = 0.03, min_gap_dist: float = 0.03,
-                 seed: int | None = None):
+                 reorient_task: str = "Reorient the vial", generic_prob: float = 0.2, min_gap_bearing: float = 0.15,
+                 min_gap_dist: float = 0.03, seed: int | None = None):
         if mode not in ("single", "phase"):
             raise ValueError(f"mode must be single or phase, not {mode!r}")
         if instructions not in ("fixed", "scene"):
             raise ValueError(f"instructions must be fixed or scene, not {instructions!r}")
-        if left_right not in ("camera", "robot"):
-            raise ValueError(f"left_right must be camera or robot, not {left_right!r}")
         self.mode, self.instructions = mode, instructions
         self.task, self.reorient_task = task, reorient_task
         self.generic_prob = generic_prob
-        self.left_right = left_right
-        # image_x is x/depth (about 0.05 is 1/20 of the D455's half-width); base y is in metres
-        self.min_gap = min_gap_image if left_right == "camera" else min_gap_robot
+        self.min_gap_bearing = min_gap_bearing  # rad (0.15 is about 9 deg), between neighbours for an ordinal
         self.min_gap_dist = min_gap_dist  # m, how much closer to the robot the "nearest" vial must be
         self.rng = random.Random(seed)
 
@@ -109,16 +116,12 @@ class InstructionLabeler:
         return EpisodeLabels(self)
 
     def left_to_right(self, vials) -> list[str] | None:
-        """Vial names from left to right, or None if two neighbours are too close to tell apart."""
-        if self.left_right == "camera":
-            keys = [v.get("image_x") for v in vials]
-        else:  # from the robot's point of view: its left is +y in the env frame (the camera faces the robot, so
-            # this is mirrored from the camera's left/right)
-            keys = [None if v.get("table_xy") is None else -v["table_xy"][1] for v in vials]
-        if any(k is None for k in keys):
+        """Vial names from the robot's left to its right, or None if two neighbours are too close to tell apart."""
+        bearings = [robot_bearing(v) for v in vials]
+        if any(b is None for b in bearings):
             return None
-        order = sorted(zip(keys, (v["name"] for v in vials)))
-        if any(b[0] - a[0] < self.min_gap for a, b in zip(order, order[1:])):
+        order = sorted(zip((-b for b in bearings), (v["name"] for v in vials)))  # largest bearing (leftmost) first
+        if any(b[0] - a[0] < self.min_gap_bearing for a, b in zip(order, order[1:])):
             return None
         return [n for _, n in order]
 

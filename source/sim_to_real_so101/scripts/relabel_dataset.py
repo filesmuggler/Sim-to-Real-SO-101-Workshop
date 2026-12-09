@@ -5,6 +5,7 @@ Writes a copy (the source is not changed); only the task metadata changes, the v
     python -m sim_to_real_so101.scripts.relabel_dataset datasets/so101_vials_ik datasets/so101_vials_ik_phase
     python -m sim_to_real_so101.scripts.relabel_dataset SRC DST --mode single --task "Put the vial in the rack"
     python -m sim_to_real_so101.scripts.relabel_dataset datasets/so101_vials_ik --mode order   # in place
+    python -m sim_to_real_so101.scripts.relabel_dataset datasets/so101_vials_scene datasets/so101_vials_scene_v2 --mode scene
 
 --mode phase (default) gives the frames of an episode's regrasp (tilted pick and set-down, when the vial couldn't be
 picked straight down) --reorient_task and the other frames --task, as ``ik_pick_place_agent.py --label_mode phase``
@@ -12,6 +13,12 @@ does while recording. --mode single gives every frame --task. --mode order keeps
 lists each episode's tasks (meta/episodes) in the order they first appear: LeRobot's writer stores them in
 ``set`` order, so run it after recording with --label_mode phase. Without DST, --mode order fixes SRC in place
 (it only rewrites meta/episodes).
+
+--mode scene rebuilds the instructions of a dataset recorded with --instructions scene from its
+meta/scene_labels.jsonl (the scene snapshot of each phase), with the current rules of utils/vial_instructions.py,
+keeping each episode's reference type and counting side where they are still unambiguous. Use it after those rules
+change (e.g. left/right counted from the robot instead of the external camera). The label mode (phase or single)
+is the one the dataset was recorded with.
 
 The regrasp is found from the gripper action alone: only its set-down opens the jaw wide (JAW_WIDE, ~37.7 in the
 leader-arm units the datasets use; the pre-grasp and the release in the rack open it to JAW_OPEN, ~29.9). A regrasp
@@ -86,6 +93,66 @@ def replace_column(table, name, values, type_=None):
     return table.set_column(i, table.schema.field(i), pa.array(values, type=type_ or table.schema.field(i).type))
 
 
+def _vial_instructions():
+    """utils/vial_instructions.py, loaded by path (this script also runs outside the package, without Isaac)."""
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "utils", "vial_instructions.py")
+    spec = importlib.util.spec_from_file_location("vial_instructions", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def scene_relabel(src, data_files, old_names):
+    """--mode scene: per data file, the new task index of each row, the task names, and the new scene_labels rows."""
+    vi = _vial_instructions()
+    rows = [json.loads(line) for line in open(os.path.join(src, "meta", "scene_labels.jsonl")) if line.strip()]
+    phase = any(sg["phase"] == "reorient" and sg["task"].startswith("Reorient") for r in rows for sg in r["segments"])
+    lab = vi.InstructionLabeler(mode="phase" if phase else "single", instructions="scene")
+    new_rows, starts, changed = [], {}, []
+    for r in rows:
+        ep = lab.episode()
+        ep.side = r.get("side", ep.side)
+        ep.ref_type = r["segments"][0]["ref"] if r["segments"] else None  # keep the type while it's unambiguous
+        for sg in r["segments"]:
+            ep.on_phase(sg["phase"], sg["scene"], sg["frame"])
+        new_rows.append({**r, **ep.meta()})
+        starts[r["episode_index"]] = [(sg["frame"], sg["task"]) for sg in ep.segments]
+        old = [sg["task"] for sg in r["segments"]]
+        new = [sg["task"] for sg in ep.segments]
+        if old != new:
+            changed.append((r["episode_index"], old, new))
+    print(f"[INFO]: {len(rows)} episodes in scene_labels.jsonl (label mode {'phase' if phase else 'single'}); "
+          f"{len(changed)} with new instructions")
+    for e, old, new in changed:
+        print(f"        episode {e}: {old} -> {new}")
+
+    names, labels = [], {}
+
+    def idx(task):
+        if task not in names:
+            names.append(task)
+        return names.index(task)
+
+    for f in data_files:
+        t = pq.read_table(f, columns=["episode_index", "frame_index", "task_index"])
+        ep, fr, ti = (t.column(c).to_numpy() for c in ("episode_index", "frame_index", "task_index"))
+        out = np.empty(len(ep), dtype=np.int64)
+        for k in range(len(ep)):
+            seg = starts.get(int(ep[k]))
+            if not seg:  # no scene labels for this episode: keep its task
+                out[k] = idx(old_names[int(ti[k])])
+                continue
+            task = seg[0][1]
+            for first, tk in seg:
+                if fr[k] >= first:
+                    task = tk
+            out[k] = idx(task)
+        labels[f] = out
+    return labels, names, new_rows
+
+
 def fix_episode_task_order(root):
     """In place, as --mode order: list each episode's tasks in the order they first appear (used after recording)."""
     root = os.path.abspath(root)
@@ -132,7 +199,7 @@ def main():
     p.add_argument("src", help="Source dataset folder (LeRobot v3.0).")
     p.add_argument("dst", nargs="?", default=None,
                    help="Output dataset folder (must not exist). Only --mode order may leave it out (in place).")
-    p.add_argument("--mode", choices=["phase", "single", "order"], default="phase")
+    p.add_argument("--mode", choices=["phase", "single", "order", "scene"], default="phase")
     p.add_argument("--task", default=None,
                    help="Task of the non-regrasp frames (phase) or of every frame (single). Default: the source's "
                         "task, if it has exactly one.")
@@ -154,6 +221,14 @@ def main():
     old_names = {int(i): t for t, i in zip(old_tasks.index, old_tasks["task_index"])}
     if args.mode == "order":
         return reorder_episode_tasks(src, dst, info, old_names, args.dry_run)
+    data_files = sorted(glob.glob(os.path.join(src, "data", "*", "*.parquet")))
+    scene_rows = None
+    if args.mode == "scene":
+        labels, names, scene_rows = scene_relabel(src, data_files, old_names)
+        print(f"[INFO]: {len(names)} tasks (was {len(old_names)})")
+        if args.dry_run:
+            return
+        return write_labels(src, dst, data_files, labels, names, info, scene_rows)
     task = args.task
     if task is None:
         if len(old_names) != 1:
@@ -164,7 +239,6 @@ def main():
         raise SystemExit("[ERROR]: --task and --reorient_task must differ")
 
     # per-frame task index of every episode
-    data_files = sorted(glob.glob(os.path.join(src, "data", "*", "*.parquet")))
     labels, n_reorient = {}, {}
     for f in data_files:
         t = pq.read_table(f, columns=["episode_index", "action"])
@@ -194,6 +268,12 @@ def main():
         print(f"[INFO]: every frame labelled {task!r}")
     if args.dry_run:
         return
+    write_labels(src, dst, data_files, labels, names, info)
+
+
+def write_labels(src, dst, data_files, labels, names, info, scene_rows=None):
+    """Copy src to dst with each data file's task_index replaced by ``labels[file]`` (indices into ``names``),
+    and the task metadata (tasks.parquet, meta/episodes, stats, info, scene_labels.jsonl) to match."""
     if os.path.exists(dst):
         raise SystemExit(f"[ERROR]: {dst} exists")
 
@@ -237,6 +317,10 @@ def main():
             json.dump(st, open(stats_path, "w"), indent=4)
     info["total_tasks"] = len(names)
     json.dump(info, open(os.path.join(dst, "meta", "info.json"), "w"), indent=4)
+    if scene_rows is not None:
+        with open(os.path.join(dst, "meta", "scene_labels.jsonl"), "w") as f:
+            for r in scene_rows:
+                f.write(json.dumps(r) + "\n")
     print(f"[INFO]: written {dst} ({len(names)} tasks: {names})")
 
 
