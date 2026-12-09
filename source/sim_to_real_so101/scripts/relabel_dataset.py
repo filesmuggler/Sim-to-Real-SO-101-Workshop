@@ -86,6 +86,15 @@ def replace_column(table, name, values, type_=None):
     return table.set_column(i, table.schema.field(i), pa.array(values, type=type_ or table.schema.field(i).type))
 
 
+def fix_episode_task_order(root):
+    """In place, as --mode order: list each episode's tasks in the order they first appear (used after recording)."""
+    root = os.path.abspath(root)
+    info = json.load(open(os.path.join(root, "meta", "info.json")))
+    tasks = pd.read_parquet(os.path.join(root, "meta", "tasks.parquet"))
+    names = {int(i): t for t, i in zip(tasks.index, tasks["task_index"])}
+    reorder_episode_tasks(root, root, info, names, False)
+
+
 def reorder_episode_tasks(src, dst, info, names, dry_run):
     """--mode order: keep every frame's task_index, list each episode's tasks in the order they first appear."""
     first = {}  # episode -> task indices in order of appearance

@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import os
 import threading
 import queue
@@ -378,6 +379,8 @@ class LeRobotRecorder:
                 self.dataset.save_episode()
                 self.dataset.finalize()
                 self._init_existing_dataset()
+                if episode.get("meta") is not None:  # optional per-episode labels, one JSON line per episode
+                    self._append_episode_meta(self.dataset.meta.total_episodes - 1, episode["meta"])
                 self.episode_queue.task_done()
 
                 self.num_recorded_episodes += 1
@@ -393,6 +396,11 @@ class LeRobotRecorder:
             except Exception as e:
                 print(f"Error in async processing: {e}")
                 continue
+
+    def _append_episode_meta(self, episode_index, meta):
+        path = os.path.join(str(self.dataset_root), "meta", "scene_labels.jsonl")
+        with open(path, "a") as f:
+            f.write(json.dumps({"episode_index": int(episode_index), **meta}) + "\n")
 
     def _save_video(self, frames_rgb, camera_name, data_type, episode_index):
         """

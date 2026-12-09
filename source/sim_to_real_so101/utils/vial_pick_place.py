@@ -20,6 +20,7 @@ Why it works the way it does (5-DOF arm):
 from __future__ import annotations
 
 import math
+import random
 from dataclasses import dataclass
 
 import torch
@@ -91,6 +92,13 @@ class PickPlaceCfg:
     # a recorded episode in which the rack shifts or turns more than this is discarded (something hit it)
     rack_moved_tol: float = 0.003  # m, horizontal
     rack_turned_tol_deg: float = 2.0
+    # which vial to move next: "heuristic" (straight-down-pickable ones first, then the closest) or "random"
+    # (uniform over the vials left, so a dataset's target isn't predictable from the layout)
+    target_order: str = "heuristic"
+    target_seed: int | None = None  # seed of the "random" order (plus the env id); None: not reproducible
+    # attach a scene snapshot (see VialPickPlaceController.scene_snapshot) to the "phase" events, for language labels
+    describe_scene: bool = False
+    label_camera: str = "camera_external_D455"  # the camera whose image left/right the snapshot reports
     verbose: bool = True
 
 
@@ -121,6 +129,8 @@ class VialPickPlaceController:
         self.vial_names = list(vials)
         self.rack_name = rack
         self.max_vials = max_vials
+        seed = None if self.cfg.target_seed is None else self.cfg.target_seed + env_id
+        self._rng = random.Random(seed)  # target choice with cfg.target_order == "random"
         self.robot = self.env.scene["robot"]
         self.device = self.env.device
         stage = sim_utils.get_current_stage()
@@ -303,8 +313,9 @@ class VialPickPlaceController:
         # Per-vial episode boundaries for dataset recording, consumed by the caller after each step:
         # ("start", vial) when a vial's first attempt begins, ("success", vial) once it is placed,
         # ("discard", vial, reason) when it is given up on after an attempt. Retries stay in the episode.
-        # Inside an episode, ("phase", vial, "reorient") as the regrasp (tilted pick and set-down) begins and
-        # ("phase", vial, "place") as the straight-down pick and insert begins; the recorder can label them apart.
+        # Inside an episode, ("phase", vial, "reorient", scene) as the regrasp (tilted pick and set-down) begins and
+        # ("phase", vial, "place", scene) as the straight-down pick and insert begins; the recorder can label them
+        # apart. scene is a scene_snapshot() with cfg.describe_scene, else None.
         self.events: list[tuple] = []
         self._episode: str | None = None  # vial whose episode is open (between its "start" and "success"/"discard")
         self._rack_ref: torch.Tensor | None = None  # rack pose when that episode started
@@ -367,8 +378,10 @@ class VialPickPlaceController:
         """Emit a recording event and track the open episode (see ``reset``)."""
         if kind == "start":
             self._episode, self._rack_ref, self._episode_shift = name, self._rack_T(), (0.0, 0.0)
-        elif kind == "phase":
-            pass  # within the open episode
+        elif kind == "phase":  # within the open episode; reason is the phase
+            scene = self.scene_snapshot(name) if self.cfg.describe_scene else None
+            self.events.append((kind, name, reason, scene))
+            return
         elif self._episode == name:
             self._episode = None
             self._log(f"{name}: episode {kind}, the rack moved at most {self._episode_shift[0]*1000:.1f} mm / "
@@ -695,6 +708,66 @@ class VialPickPlaceController:
         return best
 
     # ------------------------------------------------------------------ high-level steps
+    # ------------------------------------------------------------------ scene snapshot (language labels)
+    def _camera_T(self) -> torch.Tensor | None:
+        """World pose of cfg.label_camera's USD camera prim (+x is right in its image, it looks along -z)."""
+        import isaaclab.sim as sim_utils
+        from pxr import Usd, UsdGeom
+
+        from sim_to_real_so101.mdp.resets import _env_prim_path
+
+        if self.cfg.label_camera not in self.env.scene.keys():
+            return None
+        path = _env_prim_path(self.env.scene[self.cfg.label_camera].cfg.prim_path, self.env_id)
+        prim = sim_utils.get_current_stage().GetPrimAtPath(path)
+        if not prim.IsValid():
+            return None
+        M = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        return torch.tensor([[M[i][j] for j in range(4)] for i in range(4)], dtype=D).T  # Gf is row-vector
+
+    def _cap_color(self, name) -> str | None:
+        """Name of the vial's cap colour (closest VIAL_CAP_COLORS entry to its cap shader's colour)."""
+        import isaaclab.sim as sim_utils
+
+        from sim_to_real_so101.mdp.resets import VIAL_CAP_COLORS, _env_prim_path
+
+        path = _env_prim_path(self.env.scene[name].cfg.prim_path, self.env_id) + "/Looks/Vial_cap/Shader"
+        prim = sim_utils.get_current_stage().GetPrimAtPath(path)
+        attr = prim.GetAttribute("inputs:diffuse_color_constant") if prim.IsValid() else None
+        c = attr.Get() if attr else None
+        if c is None:
+            return None
+        return min(VIAL_CAP_COLORS, key=lambda k: sum((a - b) ** 2 for a, b in zip(VIAL_CAP_COLORS[k], c)))
+
+    def scene_snapshot(self, target) -> dict:
+        """Privileged description of the vials off the rack, for language labels (utils/vial_instructions.py).
+
+        Per vial: cap colour, state (see _vial_state), ``image_x`` (its centre's horizontal position in
+        cfg.label_camera's image as x/depth, + is right; None if behind the camera), ``table_xy`` (centre in the
+        env frame, m: +x away from the robot over the table, +y the robot's left; the base link's own frame is
+        turned 90 deg from that), ``robot_dist`` (horizontal distance of its centre from the arm's yaw axis, m)
+        and ``regrasp`` (True if it can't be picked straight down, None unless it is lying)."""
+        cam = self._camera_T()
+        ya = self._yaw_axis()
+        origin = self._t(self.env.scene.env_origins)[self.env_id].to(D).cpu()
+        vials = []
+        for n in self.vial_names:
+            if self._in_rack(n):
+                continue
+            V = self._vial_T(n)
+            c = V[:3, :3] @ torch.tensor([0.0, 0.0, VIAL_CENTRE_Z], dtype=D) + V[:3, 3]
+            image_x = None
+            if cam is not None:
+                pc = cam[:3, :3].T @ (c - cam[:3, 3])
+                image_x = round(float(pc[0] / -pc[2]), 4) if float(pc[2]) < 0 else None
+            pe = c - origin
+            state = self._vial_state(n)
+            vials.append({"name": n, "cap": self._cap_color(n), "state": state, "image_x": image_x,
+                          "table_xy": [round(float(pe[0]), 4), round(float(pe[1]), 4)],
+                          "robot_dist": round(float((c[:2] - ya[:2]).norm()), 4),
+                          "regrasp": (self._reachable_down_s(n) is None) if state == "lying" else None})
+        return {"target": target, "vials": vials, "in_rack": len(self.vial_names) - len(vials)}
+
     def _skip(self, name, reason):
         self.skipped[name] = reason
         self.failed.append(name)
@@ -726,7 +799,13 @@ class VialPickPlaceController:
                 break
             # retry a failed vial straight away (its recorded episode stays open), else pick the next one,
             # leaving vials that found no regrasp spot until another vial has been moved off the table
-            name = self._retry if self._retry in todo else self._choose_vial([n for n in todo if n not in self._deferred] or todo)
+            pool = [n for n in todo if n not in self._deferred] or todo
+            if self._retry in todo:
+                name = self._retry
+            elif self.cfg.target_order == "random":
+                name = self._rng.choice(sorted(pool))
+            else:
+                name = self._choose_vial(pool)
             self._retry = None
             state = self._vial_state(name)
             if state != "lying":
