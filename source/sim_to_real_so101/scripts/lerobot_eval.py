@@ -15,6 +15,7 @@
 import argparse
 import json
 import random
+import time
 from tqdm import tqdm
 
 from isaaclab.app import AppLauncher
@@ -53,6 +54,20 @@ parser.add_argument(
     help="Language instruction for the policy",
 )
 parser.add_argument("--rerun", action="store_true", default=False, help="Enable Rerun visualization")
+parser.add_argument(
+    "--repo_id",
+    type=str,
+    default=None,
+    help="Record every evaluated episode (success or not) into this LeRobot dataset. Needs --repo_root.",
+)
+parser.add_argument("--repo_root", type=str, default=None, help="Dataset folder for --repo_id (appended to if it exists).")
+parser.add_argument("--record_fps", type=int, default=30, help="Dataset fps; env steps are subsampled to it.")
+parser.add_argument(
+    "--model_name",
+    type=str,
+    default=None,
+    help="Model / checkpoint name stored with each recorded episode in meta/eval_results.jsonl.",
+)
 
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
@@ -83,6 +98,86 @@ from sim_to_real_so101.utils.lerobot_interface import (
     LeRobotSO101Interface,
     GR00TRemotePolicy,
 )
+
+
+def _t(x):
+    return x.torch if hasattr(x, "torch") else x
+
+
+class EvalEpisodeRecorder:
+    """Records every evaluated episode of env 0 into one LeRobot dataset, success or not.
+
+    Frames are the observation the policy saw and the joint target it sent, in the leader-arm units the
+    teleop datasets use, subsampled from the env rate to ``fps``. The outcome of each episode (success,
+    steps, task, model, ...) goes to ``meta/eval_results.jsonl``. One LeRobotRecorder is the dataset
+    writer: it encodes and saves queued episodes on a background thread.
+    """
+
+    def __init__(self, env, iface, cameras, repo_id, repo_root, task, fps):
+        from sim_to_real_so101.utils.lerobot_recorder import LeRobotRecorder
+
+        self.iface = iface
+        self.cameras = cameras
+        self.task = task
+        self.fps = fps
+        self.stride = max(1, round(1.0 / (fps * env.unwrapped.step_dt)))
+        self.writer = LeRobotRecorder(task_name=task, repo_id=repo_id, dataset_root=repo_root, fps=fps,
+                                      device="cpu", cameras=cameras, show_progress=False,
+                                      meta_file="eval_results.jsonl")
+        self.writer.init_dataset()
+        self.queued = 0
+        self.frames = None
+        print(f"[RECORD] dataset {repo_root}, cameras {list(cameras)}, {fps} fps (every {self.stride} env steps)",
+              flush=True)
+
+    def start(self):
+        self.frames = {"action": [], "state": [], **{c: [] for c in self.cameras}}
+
+    def capture(self, obs, actions, step):
+        """Store the observation the policy saw at this step and the action sent to the env."""
+        if self.frames is None or step % self.stride:
+            return
+        joints = _t(obs["policy"]["joint_pos_obs"])[0].to(torch.float32)
+        self.frames["state"].append(self.iface.get_raw_actions_from_radians(joints).cpu().numpy())
+        self.frames["action"].append(
+            self.iface.get_raw_actions_from_radians(actions[0].to(torch.float32)).cpu().numpy())
+        for c in self.cameras:
+            self.frames[c].append(_t(obs["visual"][f"rgb_{c}"])[0][..., :3].to(torch.uint8).cpu().numpy())
+
+    def finish(self, meta):
+        f, self.frames = self.frames, None
+        n = 0 if f is None else len(f["action"])
+        if n == 0:
+            print("[RECORD] episode not saved: no frames", flush=True)
+            return
+        self.writer.episode_queue.put({
+            "action_buffers": np.stack(f["action"]).astype(np.float32),
+            "observation_buffer_tensor": np.stack(f["state"]).astype(np.float32),
+            "rgb_buffer_tensors": {c: np.stack(f[c]) for c in self.cameras},
+            "total_frames": n,
+            "meta": meta,
+        })
+        self.queued += 1
+        print(f"[RECORD] episode queued: {n} frames ({n / self.fps:.1f} s), success={meta['success']}", flush=True)
+
+    def drop(self, why):
+        if self.frames is not None:
+            print(f"[RECORD] episode discarded: {why}", flush=True)
+        self.frames = None
+
+    def wait_until_written(self, stall_s=300):
+        """The writer saves episodes on a background thread; wait for it before exiting."""
+        last, t = -1, time.time()
+        while self.writer.num_recorded_episodes < self.queued:
+            if self.writer.num_recorded_episodes != last:
+                last, t = self.writer.num_recorded_episodes, time.time()
+            elif time.time() - t > stall_s:
+                print(f"[RECORD] WARNING: writer stalled, {self.writer.num_recorded_episodes}/{self.queued} "
+                      f"episodes written", flush=True)
+                return
+            time.sleep(0.5)
+        print(f"[RECORD] {self.writer.num_recorded_episodes} episode(s) written to {self.writer.dataset_root}",
+              flush=True)
 
 
 def main():
@@ -150,9 +245,34 @@ def main():
     )
     policy.connect()
 
+    # optional dataset of every evaluated episode
+    recorder = None
+    if args_cli.repo_id or args_cli.repo_root:
+        if not (args_cli.repo_id and args_cli.repo_root):
+            raise SystemExit("[ERROR]: recording needs both --repo_id and --repo_root")
+        recorder = EvalEpisodeRecorder(env, robot_iface, cameras, args_cli.repo_id, args_cli.repo_root,
+                                       args_cli.lang_instruction, args_cli.record_fps)
+
+    def episode_meta(success, terminated, truncated, steps):
+        return {
+            "success": bool(success),
+            "terminated": bool(terminated),
+            "truncated": bool(truncated),
+            "env_steps": int(steps),
+            "duration_s": round(steps * env.unwrapped.step_dt, 3),
+            "eval_episode": num_episodes,
+            "env_task": args_cli.task,
+            "seed": args_cli.seed,
+            "instruction": args_cli.lang_instruction,
+            "model": args_cli.model_name,
+            "action_horizon": args_cli.action_horizon,
+        }
+
     # reset environment
     obs, _ = env.reset()
     policy.reset()
+    if recorder is not None:
+        recorder.start()
 
     # simulate environment
     actions = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
@@ -187,6 +307,9 @@ def main():
                 joint_positions = obs["policy"]["joint_pos_obs"][0].clone()
                 actions[:] = policy.get_action(joint_positions, obs["visual"], log=True)
 
+            if recorder is not None:
+                recorder.capture(obs, actions, step)
+
             obs, rewards, terminated, truncated, info = env.step(actions)
 
             step += 1
@@ -206,14 +329,21 @@ def main():
 
                 num_episodes += 1
 
-                if is_terminated and not is_truncated:
+                success = is_terminated and not is_truncated
+                if success:
                     num_successes += 1
 
                 success_rate = (num_successes / num_episodes) * 100
+                print(f"[EPISODE {num_episodes}] {'SUCCESS' if success else 'TIMEOUT'} after {step} steps "
+                      f"({step * env.unwrapped.step_dt:.1f} s)", flush=True)
+                if recorder is not None:
+                    recorder.finish(episode_meta(success, is_terminated, is_truncated, step))
 
                 # Reset for next episode
                 obs, _ = env.reset()
                 policy.reset()
+                if recorder is not None:
+                    recorder.start()
                 step = 0
 
                 continue
@@ -226,8 +356,12 @@ def main():
                     pbar = None
 
                 print(f"[MANUAL RESET] Episode interrupted at step {step}")
+                if recorder is not None:
+                    recorder.drop("manual reset")
                 obs, _ = env.reset()
                 policy.reset()
+                if recorder is not None:
+                    recorder.start()
                 step = 0
                 continue
 
@@ -238,6 +372,9 @@ def main():
                     pbar = None
                 print(f"[INFO]: Evaluated {args_cli.num_episodes} episodes")
                 print(f"[INFO]: Success Rate: {num_successes}/{args_cli.num_episodes} ({success_rate:.1f}%)")
+                if recorder is not None:
+                    recorder.drop("evaluation finished")  # the reset after the last episode opened a new one
+                    recorder.wait_until_written()
                 env.close()
                 simulation_app.close()
 

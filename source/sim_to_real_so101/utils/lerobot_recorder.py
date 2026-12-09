@@ -46,8 +46,10 @@ class LeRobotRecorder:
         depth: bool = False, # not saved in lerobot dataset
         instance_id_seg: bool = False, # not saved in lerobot dataset
         show_progress: bool = True,  # per-frame progress bar while an episode is written
+        meta_file: str = "scene_labels.jsonl",  # meta/<file> that episode["meta"] is appended to
     ):
         self.show_progress = show_progress
+        self.meta_file = meta_file
 
         self.fps = fps
         self.dt = 1 / self.fps
@@ -398,7 +400,7 @@ class LeRobotRecorder:
                 continue
 
     def _append_episode_meta(self, episode_index, meta):
-        path = os.path.join(str(self.dataset_root), "meta", "scene_labels.jsonl")
+        path = os.path.join(str(self.dataset_root), "meta", self.meta_file)
         with open(path, "a") as f:
             f.write(json.dumps({"episode_index": int(episode_index), **meta}) + "\n")
 
