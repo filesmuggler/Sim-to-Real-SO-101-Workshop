@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import os
 import threading
 import queue
@@ -45,8 +46,10 @@ class LeRobotRecorder:
         depth: bool = False, # not saved in lerobot dataset
         instance_id_seg: bool = False, # not saved in lerobot dataset
         show_progress: bool = True,  # per-frame progress bar while an episode is written
+        meta_file: str = "scene_labels.jsonl",  # meta/<file> that episode["meta"] is appended to
     ):
         self.show_progress = show_progress
+        self.meta_file = meta_file
 
         self.fps = fps
         self.dt = 1 / self.fps
@@ -260,11 +263,11 @@ class LeRobotRecorder:
 
         self.current_frame += 1
 
-    def add_dataset_frame(self, action, observation, rgb_buffers, frame_index):
+    def add_dataset_frame(self, action, observation, rgb_buffers, frame_index, task=None):
         frame = {
             "action": action,
             "observation.state": observation,
-            "task": self.task_name,
+            "task": self.task_name if task is None else task,
         }
         for camera_name in self.cameras.keys():
             frame[f"observation.images.{camera_name}"] = rgb_buffers[camera_name]
@@ -343,6 +346,7 @@ class LeRobotRecorder:
                 rgb_buffer_tensors = episode["rgb_buffer_tensors"]
                 
                 total_frames = episode["total_frames"]
+                tasks = episode.get("tasks")  # optional per-frame task strings, else self.task_name
 
                 for frame_index in tqdm(range(total_frames), desc="Processing frames", unit="frame", disable=not self.show_progress):
                     rgb_buffers = {}
@@ -354,6 +358,7 @@ class LeRobotRecorder:
                         observation_buffer_tensor[frame_index],
                         rgb_buffers,
                         frame_index,
+                        task=None if tasks is None else tasks[frame_index],
                     )
 
                 # Save depth and RGB videos for each camera (once per episode, after processing all frames)
@@ -376,6 +381,8 @@ class LeRobotRecorder:
                 self.dataset.save_episode()
                 self.dataset.finalize()
                 self._init_existing_dataset()
+                if episode.get("meta") is not None:  # optional per-episode labels, one JSON line per episode
+                    self._append_episode_meta(self.dataset.meta.total_episodes - 1, episode["meta"])
                 self.episode_queue.task_done()
 
                 self.num_recorded_episodes += 1
@@ -391,6 +398,11 @@ class LeRobotRecorder:
             except Exception as e:
                 print(f"Error in async processing: {e}")
                 continue
+
+    def _append_episode_meta(self, episode_index, meta):
+        path = os.path.join(str(self.dataset_root), "meta", self.meta_file)
+        with open(path, "a") as f:
+            f.write(json.dumps({"episode_index": int(episode_index), **meta}) + "\n")
 
     def _save_video(self, frames_rgb, camera_name, data_type, episode_index):
         """

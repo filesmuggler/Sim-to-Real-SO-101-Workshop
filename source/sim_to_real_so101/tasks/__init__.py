@@ -106,6 +106,25 @@ gym.register(
 
 
 gym.register(
+    id="Lerobot-So101-Teleop-Vials-To-Rack-NoWalls-Eval",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.vials_to_rack_env_cfg:VialsToRackNoWallsEvalEnvCfg",
+    },
+)
+
+gym.register(
+    id="Lerobot-So101-Teleop-Vials-To-Rack-NoWalls-DR-Eval",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.vials_to_rack_env_cfg:VialsToRackNoWallsEvalDREnvCfg",
+    },
+)
+
+
+gym.register(
     id="Lerobot-So101-Teleop-Vials-To-Rack-DR-Eval",
     entry_point="isaaclab.envs:ManagerBasedRLEnv",
     disable_env_checker=True,

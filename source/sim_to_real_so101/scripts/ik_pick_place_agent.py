@@ -13,6 +13,19 @@ episodes into the same dataset; every env resets on its own as soon as its scene
     python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 50 --num_envs 4 \\
         --repo_id local/so101_vials_ik --repo_root datasets/so101_vials_ik --task_name "Put the vial in the rack"
 
+--label_mode phase labels the regrasp part of an episode (tilted pick and set-down, when the vial can't be
+picked straight down) with --reorient_task, and the rest with --task_name. The default, single, stores
+--task_name with every frame. scripts/relabel_dataset.py applies the same labels to an existing dataset.
+
+--instructions scene names the vial in each instruction from the sim's state ("Reorient the vial with the pink
+cap", "Put the second vial from the left in the rack", see utils/vial_instructions.py) and writes each episode's
+scene and instructions to <repo_root>/meta/scene_labels.jsonl. Use it with --target_order random, so the target
+isn't predictable from the layout:
+
+    python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 200 --num_envs 4 \\
+        --repo_id local/so101_vials_scene --repo_root datasets/so101_vials_scene --task_name "Put the vial in the rack" \\
+        --label_mode phase --instructions scene --target_order random
+
 Look for "[PICKPLACE]" (controller) and "[RACK]" (the task's own success check) in the log.
 See docs/ik-pick-place.md for how it works.
 """
@@ -63,7 +76,22 @@ parser.add_argument("--report_s", type=float, default=60.0, help="Print a throug
 parser.add_argument("--frames_every", type=int, default=15, help="Save every N-th frame.")
 parser.add_argument("--repo_id", type=str, default=None, help="Dataset repo id (recording needs repo_id, repo_root and task_name).")
 parser.add_argument("--repo_root", type=str, default=None, help="Dataset folder (appended to if it exists).")
-parser.add_argument("--task_name", type=str, default=None, help="Task string stored with every frame.")
+parser.add_argument("--task_name", type=str, default=None,
+                    help="Task string stored with every frame (with --label_mode phase: with the non-regrasp frames).")
+parser.add_argument("--label_mode", choices=["single", "phase"], default="single",
+                    help="single: --task_name for the whole episode. phase: the regrasp part of an episode gets "
+                         "--reorient_task, the straight-down pick and insert --task_name.")
+parser.add_argument("--reorient_task", type=str, default="Reorient the vial",
+                    help="Task string of the regrasp frames with --label_mode phase.")
+parser.add_argument("--instructions", choices=["fixed", "scene"], default="fixed",
+                    help="fixed: --task_name / --reorient_task. scene: name the target vial from the sim's state (cap "
+                         "colour, position from the left/right, the one needing a regrasp, or 'a vial'), see "
+                         "utils/vial_instructions.py; also writes meta/scene_labels.jsonl.")
+parser.add_argument("--target_order", choices=["heuristic", "random"], default="heuristic",
+                    help="Which vial to move next: heuristic (straight-down-pickable first, then the closest) or random "
+                         "(uniform, seeded by --seed). Use random with --instructions scene.")
+parser.add_argument("--generic_prob", type=float, default=0.2,
+                    help="With --instructions scene: share of episodes that say 'a vial' instead of naming the vial.")
 parser.add_argument("--record_fps", type=int, default=30, help="Dataset fps; env steps are subsampled to it.")
 parser.add_argument("--record_buffer_s", type=float, default=120.0,
                     help="Longest episode buffered per env, in seconds (CPU RAM: ~1.6 MB per frame for the two cameras). "
@@ -189,13 +217,14 @@ class VialEpisodeRecorder:
     """Records one LeRobot episode per vial, for every parallel env, into one dataset.
 
     Each env buffers its current episode in CPU RAM. ("start", vial) opens an episode, ("success", vial)
-    hands it to the dataset writer and ("discard", vial, reason) drops it. Frames are the env's
+    hands it to the dataset writer and ("discard", vial, reason) drops it; ("phase", vial, phase, scene) sets the
+    task string of the following frames, through ``labeler`` (utils/vial_instructions.py). Frames are the env's
     observations and the joint targets sent to the sim, converted to the leader-arm units the teleop
     datasets use, subsampled from the env rate to ``fps``. One LeRobotRecorder is used only as the
     dataset writer (its background thread encodes and saves the queued episodes).
     """
 
-    def __init__(self, env, repo_id, repo_root, task_name, fps, buffer_s, target=None):
+    def __init__(self, env, repo_id, repo_root, task_name, fps, buffer_s, target=None, labeler=None):
         from sim_to_real_so101.utils.lerobot_interface import LeRobotSO101Interface
         from sim_to_real_so101.utils.lerobot_recorder import LeRobotRecorder
 
@@ -211,6 +240,10 @@ class VialEpisodeRecorder:
                                       device="cpu", cameras=cameras, show_progress=False)
         self.writer.init_dataset()
         self.fps = fps
+        # task string of each frame (--label_mode, --instructions); the default one stores task_name throughout
+        from sim_to_real_so101.utils.vial_instructions import InstructionLabeler
+        self.labeler = labeler or InstructionLabeler(task=task_name)
+        self.task_name = task_name
         self.stride = max(1, round(1.0 / (fps * u.step_dt)))
         # with --camera_hz only every render_interval-th physics step renders: capture exactly those steps
         self.render_every = u.cfg.sim.render_interval // u.cfg.decimation
@@ -222,6 +255,7 @@ class VialEpisodeRecorder:
         self.frames = [None] * n  # per env: dict of lists
         self.first = [0] * n
         self.overflow = [False] * n
+        self.labels = [None] * n  # per env: EpisodeLabels of the open episode
         self.queued = 0
         self.saved_frames = 0
         self.target = target  # stop after this many saved episodes (None: no limit)
@@ -243,8 +277,14 @@ class VialEpisodeRecorder:
                 if self.active[i] is not None:
                     self._drop(i, "a new episode started before it ended")
                 self.active[i], self.first[i], self.overflow[i] = vial, step, False
-                self.frames[i] = {"action": [], "state": [], **{c: [] for c in self.cameras}}
+                self.frames[i] = {"action": [], "state": [], "task": [], **{c: [] for c in self.cameras}}
+                self.labels[i] = self.labeler.episode()
                 print(f"[RECORD{self._tag(i)}] episode started: {vial}", flush=True)
+            elif kind == "phase" and self.active[i] == vial:
+                before = self.labels[i].task
+                task = self.labels[i].on_phase(ev[2], ev[3] if len(ev) > 3 else None, len(self.frames[i]["action"]))
+                if task != before:
+                    print(f"[RECORD{self._tag(i)}] {vial}: {task!r}", flush=True)
             elif kind == "discard" and self.active[i] == vial:
                 self._drop(i, ev[2])
             elif kind == "success" and self.active[i] == vial:
@@ -257,17 +297,30 @@ class VialEpisodeRecorder:
                 elif n == 0:
                     self._drop(i, "no frames")
                 else:
-                    self.writer.episode_queue.put({
+                    episode = {
                         "action_buffers": np.stack(f["action"]),
                         "observation_buffer_tensor": np.stack(f["state"]),
                         "rgb_buffer_tensors": {c: np.stack(f[c]) for c in self.cameras},
                         "total_frames": n,
-                    })
+                    }
+                    tasks = [self.task_name if t is None else t for t in f["task"]]
+                    if any(t != self.task_name for t in tasks):
+                        episode["tasks"] = tasks
+                    if self.labeler.instructions == "scene":
+                        episode["meta"] = {"vial": vial, **self.labels[i].meta()}  # -> meta/scene_labels.jsonl
+                    self.writer.episode_queue.put(episode)
                     self.queued += 1
                     self.saved_frames += n
                     progress = f"{self.queued}/{self.target}" if self.target else f"{self.queued}"
-                    print(f"[RECORD{self._tag(i)}] episode saved: {vial}, {n} frames ({n / self.fps:.1f} s) [{progress}]",
-                          flush=True)
+                    runs = []  # (task, frames) in order
+                    for t in tasks:
+                        if runs and runs[-1][0] == t:
+                            runs[-1][1] += 1
+                        else:
+                            runs.append([t, 1])
+                    labels = " -> ".join(f"{t!r} ({k})" for t, k in runs) if len(runs) > 1 or tasks[0] != self.task_name else ""
+                    print(f"[RECORD{self._tag(i)}] episode saved: {vial}, {n} frames ({n / self.fps:.1f} s)"
+                          + (f", {labels}" if labels else "") + f" [{progress}]", flush=True)
                     self.active[i], self.frames[i] = None, None
 
     def capture(self, env, obs, actions, step):
@@ -293,6 +346,7 @@ class VialEpisodeRecorder:
                 continue
             f["action"].append(act[k])
             f["state"].append(state[k])
+            f["task"].append(self.labels[i].task)
             for c in self.cameras:
                 f[c].append(rgb[c][k])
 
@@ -359,11 +413,24 @@ def main():
     if any([args_cli.repo_id, args_cli.repo_root, args_cli.task_name]):
         if not all([args_cli.repo_id, args_cli.repo_root, args_cli.task_name]):
             raise SystemExit("[ERROR]: recording needs --repo_id, --repo_root and --task_name")
+        from sim_to_real_so101.utils.vial_instructions import InstructionLabeler
+        labeler = InstructionLabeler(mode=args_cli.label_mode, instructions=args_cli.instructions,
+                                     task=args_cli.task_name, reorient_task=args_cli.reorient_task,
+                                     generic_prob=args_cli.generic_prob,
+                                     seed=args_cli.seed)
+        print(f"[RECORD] labels: --label_mode {args_cli.label_mode}, --instructions {args_cli.instructions}"
+              + (", left/right from the robot's point of view" if args_cli.instructions == "scene" else ""), flush=True)
+        if args_cli.instructions == "scene" and args_cli.target_order != "random":
+            print("[WARNING]: --instructions scene with --target_order heuristic: the target follows from the layout, "
+                  "so a policy can ignore the instruction; use --target_order random", flush=True)
         recorder = VialEpisodeRecorder(env, args_cli.repo_id, args_cli.repo_root, args_cli.task_name,
-                                       args_cli.record_fps, args_cli.record_buffer_s, target=args_cli.num_dataset_episodes)
+                                       args_cli.record_fps, args_cli.record_buffer_s, target=args_cli.num_dataset_episodes,
+                                       labeler=labeler)
 
     pp_cfg = PickPlaceCfg(max_attempts=args_cli.max_attempts, max_attempt_s=args_cli.max_attempt_s,
-                          avoid_scene=not args_cli.no_scene_avoidance)
+                          avoid_scene=not args_cli.no_scene_avoidance, target_order=args_cli.target_order,
+                          target_seed=args_cli.seed,
+                          describe_scene=recorder is not None and args_cli.instructions == "scene")
     if args_cli.scenes is None and args_cli.num_dataset_episodes is None:
         n_scenes = n_envs
     # reset inside inference mode: the task's grasp/placement terms keep state tensors that were
@@ -469,6 +536,10 @@ def main():
           f"{3600 * total_placed / max(wall, 1e-6):.0f} vials/h", flush=True)
     if recorder is not None:
         recorder.wait_until_written()
+        if recorder.labeler.mode == "phase" or recorder.labeler.instructions == "scene":
+            # LeRobot lists each episode's tasks (meta/episodes) in set order; put them in the order they appear
+            from sim_to_real_so101.scripts.relabel_dataset import fix_episode_task_order
+            fix_episode_task_order(recorder.writer.dataset_root)
     env.close()
 
 

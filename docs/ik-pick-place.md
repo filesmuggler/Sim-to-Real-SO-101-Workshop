@@ -129,6 +129,58 @@ python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 5
   vial with a regrasp takes about 25 s.
 - **Clean exit.** Episodes are written on a background thread. The script waits for it before exiting, so let
   it print `[RECORD] N episode(s) written`.
+- **Task labels.** `--label_mode single` (the default) stores `--task_name` with every frame. With
+  `--label_mode phase`, the regrasp part of an episode (from the start of the tilted pick to the end of the
+  set-down) gets `--reorient_task` (default `"Reorient the vial"`). The straight-down pick and insert keep
+  `--task_name`. The instruction then changes partway through an episode that has a regrasp, so the policy
+  learns the two skills under separate instructions. The controller marks the boundaries with
+  `("phase", vial, "reorient" | "place")` events.
+- **Naming the vial (`--instructions scene`).** Each instruction names the target vial using the sim's state
+  instead of saying "the vial". Examples: "Reorient the vial with the pink cap", "Put the second vial from
+  the left in the rack". The controller takes a scene snapshot of the vials that aren't in the rack as each
+  phase begins. A snapshot records each vial's cap colour, its centre's horizontal position in the external
+  camera's image, its position on the table (env frame: +x away from the robot, +y the robot's left), its
+  distance and bearing from the arm's yaw axis, and whether a straight-down grasp reaches it.
+  [utils/vial_instructions.py](../source/sim_to_real_so101/utils/vial_instructions.py) then picks a reference
+  that is unambiguous in that scene:
+  - **only:** "the vial", when it is the only vial left.
+  - **color:** the cap colour, when no other vial has that colour.
+  - **ordinal:** first, second or third from the left or the right, always from the robot's point of view.
+    Vials are ordered by their bearing around the arm's yaw axis, the robot's left being counter-clockwise.
+    Used only when neighbouring vials are at least 0.15 rad (about 9°) apart. The external camera faces the
+    robot, so in its image the robot's left is on the right. (Datasets recorded before 2026-12-09 counted
+    from the camera's image; `relabel_dataset.py SRC DST --mode scene` relabels them.)
+  - **nearest:** "the vial nearest the robot", when it is at least 3 cm closer to the arm's yaw axis than
+    any other vial.
+  - **reorient:** "the vial that needs reorienting", when it is the only vial out of a straight-down
+    grasp's reach.
+  - **generic:** "a vial", in a `--generic_prob` (default 0.2) share of episodes.
+
+  An episode keeps its reference type into the "Put" phase while that type stays unambiguous. The vial moved
+  during the regrasp, so the reference is recomputed from the new scene: "second from the left" can become
+  "first from the left". If the type is no longer unambiguous, another valid type is drawn. After a regrasp
+  that is usually "nearest the robot", because the vial was set down close to the arm. With
+  `--label_mode single`, the whole episode keeps the first instruction, "Put … in the rack".
+
+  Each saved episode's vial, reference type, instructions (with their first frame) and scene snapshots are
+  appended to `<repo_root>/meta/scene_labels.jsonl`, keyed by `episode_index`. When the run ends, the agent
+  runs the `--mode order` fix (below) on the dataset itself.
+
+  **Use `--target_order random` with it.** By default the controller picks straight-down-pickable vials
+  first, then the closest one. A policy could learn that order and ignore the instruction. `random` draws the
+  next vial uniformly, seeded by `--seed`.
+- **Relabelling old datasets.** `scripts/relabel_dataset.py SRC DST [--mode phase|single]` writes a copy of a
+  v3.0 dataset with these labels. It needs only numpy, pandas and pyarrow, and leaves the videos untouched.
+  It finds the regrasp from the gripper action alone: only the regrasp set-down opens the jaw wide, to about
+  37.7 instead of 29.9. On `so101_vials_ik_v2_81ep`, it labelled 37 of 81 episodes, 13,423 frames. LeRobot
+  loads the copy with both tasks, and the boundary frame shows the vial set down with the gripper backing off.
+  If an earlier attempt in the same episode failed, that attempt stays labelled `--task` (the gripper action
+  can't tell whether it was a regrasp).
+- **Episode task order.** Each episode also lists its tasks in `meta/episodes`, and visualizers show that
+  list. LeRobot's writer stores the list in `set` order, so a phase-labelled recording can list "Put" before
+  "Reorient". After recording, `relabel_dataset.py datasets/<name> --mode order` fixes this in place. It
+  lists each episode's tasks in the order they first appear, rewrites only `meta/episodes`, and leaves the
+  per-frame labels unchanged. Add `--dry_run` to only report which episodes are out of order.
 
 The log shows each episode as `[RECORD] episode started / saved / discarded <vial>: <reason>`.
 
