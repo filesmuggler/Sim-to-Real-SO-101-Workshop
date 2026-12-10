@@ -462,3 +462,27 @@ class VialsToRackNoWallsDREnvCfg(VialsToRackDREnvCfg):
     """
     scene: VialsToRackNoWallsDRSceneCfg = VialsToRackNoWallsDRSceneCfg()
     events: VialsToRackNoWallsEventDRCfg = VialsToRackNoWallsEventDRCfg()
+
+
+@configclass
+class VialsToRackNoWallsEvalEnvCfg(VialsToRackNoWallsEnvCfg):
+    """
+    No-walls eval config: success termination and the same 450-step limit as VialsToRackEvalEnvCfg.
+    """
+    terminations: VialsToRackTerminationsCfg = VialsToRackTerminationsCfg()
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.episode_length_s = 450 / 60.0
+
+
+@configclass
+class VialsToRackNoWallsEvalDREnvCfg(VialsToRackNoWallsDREnvCfg):
+    """
+    No-walls eval config with Domain Randomization.
+    """
+    terminations: VialsToRackTerminationsCfg = VialsToRackTerminationsCfg()
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.episode_length_s = 450 / 60.0

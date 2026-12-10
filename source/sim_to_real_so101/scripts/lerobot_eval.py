@@ -35,6 +35,12 @@ parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument("--seed", type=int, default=1984, help="Environment seed")
 parser.add_argument("--num_episodes", type=int, default=10, help="Number of episodes to evaluate")
 parser.add_argument(
+    "--episode_length_s",
+    type=float,
+    default=None,
+    help="Override the task's episode time limit in seconds (the Eval tasks default to 7.5 s).",
+)
+parser.add_argument(
     "--rename_map",
     type=str,
     required=False,
@@ -191,6 +197,9 @@ def main():
         use_fabric=not args_cli.disable_fabric
     )
     env_cfg.seed = args_cli.seed
+    if args_cli.episode_length_s is not None:
+        env_cfg.episode_length_s = args_cli.episode_length_s
+        print(f"[INFO]: Episode time limit set to {args_cli.episode_length_s} s")
 
     # Seed all RNGs for reproducible episode resets
     random.seed(args_cli.seed)
