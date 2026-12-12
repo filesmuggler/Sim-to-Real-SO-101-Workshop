@@ -116,7 +116,9 @@ def plot_episodes(root: Path, repo_id: str, out_dir: Path) -> list[Path]:
         for j, ax in enumerate(axes):
             ax.plot(t, state[:, j], color="tab:blue", lw=1.3, label="observation.state")
             ax.plot(t, action[:, j], color="tab:red", lw=1.0, ls="--", label="action (executed)")
-            ax.set_ylabel(JOINTS[j] + (" (0-100)" if j == 5 else " (deg)"))
+            # dataset units: arm joints map their range onto -100..100 (about 1 deg per unit, 1.6 for wrist_roll),
+            # gripper 0..100
+            ax.set_ylabel(JOINTS[j] + (" (0..100)" if j == 5 else " (-100..100)"))
             ax.grid(alpha=0.25)
         axes[-1].set_xlabel("time (s)")
         axes[0].legend(loc="upper right", fontsize=8, ncol=5)
