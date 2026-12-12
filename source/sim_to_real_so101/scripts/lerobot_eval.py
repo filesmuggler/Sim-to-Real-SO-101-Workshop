@@ -129,7 +129,7 @@ class EvalEpisodeRecorder:
         self.stride = max(1, round(1.0 / (fps * env.unwrapped.step_dt)))
         self.writer = LeRobotRecorder(task_name=task, repo_id=repo_id, dataset_root=repo_root, fps=fps,
                                       device="cpu", cameras=cameras, show_progress=False,
-                                      meta_file="eval_results.jsonl")
+                                      meta_file="eval_results.jsonl", parallel_encoding=False)
         self.writer.init_dataset()
         self.queued = 0
         self.frames = None
