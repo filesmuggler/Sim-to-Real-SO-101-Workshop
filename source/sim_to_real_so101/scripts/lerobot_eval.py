@@ -52,7 +52,13 @@ parser.add_argument(
 )
 parser.add_argument("--policy_host", type=str, default="localhost", help="GR00T policy server host")
 parser.add_argument("--policy_port", type=int, default=5555, help="GR00T policy server port")
-parser.add_argument("--action_horizon", type=int, default=16, help="Number of action steps to execute per server query")
+parser.add_argument(
+    "--action_horizon",
+    type=int,
+    default=None,
+    help="Env steps to execute per server query. Default: 200 for an ACT server (its whole 100-frame chunk at "
+    "60 Hz with --action-repeat 2), 16 for any other server.",
+)
 parser.add_argument(
     "--lang_instruction",
     type=str,
@@ -274,7 +280,7 @@ def main():
             "seed": args_cli.seed,
             "instruction": args_cli.lang_instruction,
             "model": args_cli.model_name,
-            "action_horizon": args_cli.action_horizon,
+            "action_horizon": policy.action_horizon,
         }
 
     # reset environment
