@@ -1,0 +1,363 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Validate an eval dataset recorded by lerobot_eval.py, plot it, push it, and document the run in its HF card.
+
+Runs on the host (no Isaac Sim): needs lerobot, huggingface_hub and matplotlib.
+
+    python source/sim_to_real_so101/scripts/eval_push.py --root outputs/<run> --repo-id <user>/<name> \\
+        --card card.json [--push | --card-only]
+
+Without --push / --card-only it only validates, writes the plots and prints the card section.
+
+* Validation: loads the dataset with LeRobot, decodes frames of the first and last episode, and checks that
+  meta/eval_results.jsonl has one line per episode.
+* Plots (plots/episode_<index>.png): per joint, the observed state, the executed action, every predicted chunk
+  from meta/eval_predictions/ (recorded by lerobot_eval.py, or rebuilt by eval_predictions_offline.py), and a
+  marker for each server query; the title gives the action horizon and the episode outcome.
+* Card: a marked "Evaluation run" section (replaced in place on re-runs) with the exact commands, every
+  parameter value, code and package versions (from meta/eval_runs.jsonl), what --card adds (checkpoint,
+  training config, policy server command, notes), per-episode results and the plots.
+
+--card JSON (all keys optional): summary, result_notes, notes (list), policy (dict) or policy_path (a
+pretrained_model/ dir; its train_config.json fills the policy table), server_command, server_params (dict),
+and for datasets recorded before eval_runs.jsonl existed: eval_command, eval_params, code, environment.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+START, END = "<!-- eval-run:start -->", "<!-- eval-run:end -->"
+JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# validation
+# ---------------------------------------------------------------------------------------------------------------
+def validate(repo_id: str, root: Path):
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    ds = LeRobotDataset(repo_id, root=root, video_backend="pyav")
+    meta = ds.meta
+    print(f"{repo_id}: {meta.total_episodes} episodes, {meta.total_frames} frames, {meta.fps} fps, "
+          f"cameras {meta.video_keys}, version {meta.info['codebase_version']}")
+    eps = meta.episodes
+    for e in sorted({0, meta.total_episodes - 1}):
+        for i in (eps["dataset_from_index"][e], eps["dataset_to_index"][e] - 1):
+            item = ds[int(i)]
+            assert all(item[k].ndim == 3 for k in meta.video_keys), f"bad frame {i}"
+    res = read_jsonl(root / "meta" / "eval_results.jsonl")
+    assert len(res) == meta.total_episodes, f"eval_results.jsonl has {len(res)} lines, {meta.total_episodes} episodes"
+    print(f"  frames decode; eval_results.jsonl: {sum(r['success'] for r in res)}/{len(res)} flagged success")
+    return ds
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# plots
+# ---------------------------------------------------------------------------------------------------------------
+def episode_arrays(root: Path):
+    import pandas as pd
+
+    df = pd.concat(pd.read_parquet(f) for f in sorted((root / "data").glob("*/*.parquet")))
+    out = {}
+    for e, d in df.groupby("episode_index"):
+        d = d.sort_values("frame_index")
+        out[int(e)] = (np.stack(d["observation.state"].values), np.stack(d["action"].values))
+    return out
+
+
+def plot_episodes(root: Path, repo_id: str, out_dir: Path) -> list[Path]:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fps = json.loads((root / "meta" / "info.json").read_text())["fps"]
+    results = {r["episode_index"]: r for r in read_jsonl(root / "meta" / "eval_results.jsonl")}
+    runs = {r["eval_run"]: r for r in read_jsonl(root / "meta" / "eval_runs.jsonl")}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for e, (state, action) in episode_arrays(root).items():
+        res = results.get(e, {})
+        run = runs.get(res.get("eval_run"), {})
+        pred_path = root / "meta" / "eval_predictions" / f"episode_{e:06d}.npz"
+        pred = np.load(pred_path) if pred_path.exists() else None
+        stride = int(pred["record_every_n_env_steps"]) if pred is not None else \
+            run.get("resolved", {}).get("record_every_n_env_steps", 2)
+        dt = run.get("resolved", {}).get("env_step_dt", 1.0 / (fps * stride))
+        t = np.arange(len(state)) / fps
+
+        fig, axes = plt.subplots(6, 1, figsize=(16, 17), sharex=True)
+        if pred is not None:
+            q, chunks = pred["query_env_step"], pred["chunks"]
+            horizon = int(pred["action_horizon"])
+            for j, ax in enumerate(axes):
+                for k in range(len(q)):
+                    tc = (q[k] + np.arange(chunks.shape[1])) * dt
+                    ax.plot(tc, chunks[k, :, j], color="tab:green", lw=0.8, alpha=0.45,
+                            label="predicted chunks" if k == 0 else None)
+                    if horizon > 0:  # the part of this chunk that was executed
+                        n = min(horizon, chunks.shape[1])
+                        ax.plot(tc[:n], chunks[k, :n, j], color="tab:green", lw=2.0, alpha=0.9,
+                                label="executed part of each chunk" if k == 0 else None)
+                for k, qs in enumerate(q):
+                    ax.axvline(qs * dt, color="0.55", lw=0.6, alpha=0.5, ls=":",
+                               label="new prediction (server query)" if k == 0 else None)
+            pred_desc = (f"{len(q)} queries, chunk {chunks.shape[1]} env steps ({chunks.shape[1] / stride:.0f} frames), "
+                         f"executed {horizon} env steps ({horizon / stride:.0f} frames) per query; "
+                         f"predictions: {str(pred['source'])}")
+        else:
+            horizon = res.get("action_horizon")
+            pred_desc = "no predictions recorded"
+        for j, ax in enumerate(axes):
+            ax.plot(t, state[:, j], color="tab:blue", lw=1.3, label="observation.state")
+            ax.plot(t, action[:, j], color="tab:red", lw=1.0, ls="--", label="action (executed)")
+            ax.set_ylabel(JOINTS[j] + (" (0-100)" if j == 5 else " (deg)"))
+            ax.grid(alpha=0.25)
+        axes[-1].set_xlabel("time (s)")
+        axes[0].legend(loc="upper right", fontsize=8, ncol=5)
+        outcome = "SUCCESS" if res.get("success") else "no success"
+        fig.suptitle(f"{repo_id}  -  episode {e}: {outcome} after {res.get('duration_s', len(t) / fps)} s  -  "
+                     f"action_horizon = {horizon} env steps\n{pred_desc}", fontsize=11)
+        fig.tight_layout(rect=(0, 0, 1, 0.97))
+        p = out_dir / f"episode_{e:06d}.png"
+        fig.savefig(p, dpi=70)
+        plt.close(fig)
+        paths.append(p)
+    print(f"  {len(paths)} plots in {out_dir}")
+    return paths
+
+
+RACK_SIZE = 0.12  # m, square footprint (utils/vial_pick_place.py)
+VIAL_LEN = 0.10  # m, drawn length of a lying vial
+
+
+def plot_layouts(root: Path, repo_id: str, out_dir: Path) -> Path | None:
+    """Top-down view of where the rack and vials started in every episode (from eval_results.jsonl "layout").
+
+    Drawn as seen from behind the robot: +x (away from the robot) up, +y (the robot's left) to the left.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Polygon
+
+    res = [r for r in read_jsonl(root / "meta" / "eval_results.jsonl") if (r.get("layout") or {}).get("vials")]
+    if not res:
+        return None
+
+    def P(x, y):  # env (x, y) -> plot (horizontal, vertical); the horizontal axis is inverted below
+        return y, x
+
+    caps = {"pink": "#d63384", "blue": "#1f52cf"}
+    fig, ax = plt.subplots(figsize=(9, 9))
+    for r in res:
+        lay, e, ok = r["layout"], r["episode_index"], r["success"]
+        edge = "tab:green" if ok else "0.35"
+        if lay.get("rack"):
+            cx, cy = lay["rack"]["xy"]
+            a = np.radians(lay["rack"]["yaw_deg"])
+            rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+            corners = (rot @ (np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]).T * RACK_SIZE / 2)).T + [cx, cy]
+            ax.add_patch(Polygon([P(*c) for c in corners], closed=True, fill=False, ec=edge,
+                                 lw=2.2 if ok else 1, alpha=0.8))
+            ax.annotate(f"R{e}", P(cx, cy), fontsize=7, ha="center", va="center", color=edge)
+        for v in lay["vials"]:
+            x, y = v["xy"]
+            col = caps.get(v.get("cap"), "0.4")
+            if v["state"] == "lying":
+                d = np.array([np.cos(np.radians(v["yaw_deg"])), np.sin(np.radians(v["yaw_deg"]))]) * VIAL_LEN / 2
+                (u0, w0), (u1, w1) = P(x - d[0], y - d[1]), P(x + d[0], y + d[1])
+                ax.plot([u0, u1], [w0, w1], color=col, lw=3, alpha=0.7, solid_capstyle="round")
+                ax.plot(u1, w1, "o", color=col, ms=4)  # cap end
+            else:
+                hollow = v["state"] == "in_rack"
+                ax.plot(*P(x, y), "s" if hollow else "o", color=col, ms=7, mfc="none" if hollow else col)
+            ax.annotate(str(e), P(x, y), fontsize=6, xytext=(3, 3), textcoords="offset points", color="0.2")
+    base = next((r["layout"]["robot_base"] for r in res if r["layout"].get("robot_base")), None)
+    if base:
+        ax.plot(*P(*base["xy"]), marker="^", color="k", ms=12)
+        ax.annotate("robot base", P(*base["xy"]), xytext=(8, -4), textcoords="offset points")
+    ax.set_aspect("equal")
+    ax.invert_xaxis()  # +y (the robot's left) to the left
+    ax.set_xlabel("y (m): robot's left <-")
+    ax.set_ylabel("x (m): away from the robot ->")
+    ax.grid(alpha=0.3)
+    ax.set_title(f"{repo_id}: start layout of {len(res)} episodes, seen from behind the robot\n"
+                 "rack = square, R<episode> (green: successful episode); lying vial = bar, dot at the cap\n"
+                 "standing vial = dot; already in rack = hollow square; colour = cap; small numbers = episode",
+                 fontsize=9)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    p = out_dir / "layout.png"
+    fig.tight_layout()
+    fig.savefig(p, dpi=80)
+    plt.close(fig)
+    return p
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# card
+# ---------------------------------------------------------------------------------------------------------------
+def table(rows: dict) -> str:
+    out = ["| Parameter | Value |", "|---|---|"]
+    for k, v in rows.items():
+        v = "*(not set)*" if v is None or v == "" else "`" + (json.dumps(v) if isinstance(v, (dict, list)) else str(v)) + "`"
+        out.append(f"| `{k}` | {v} |")
+    return "\n".join(out)
+
+
+def policy_from_checkpoint(path: Path) -> dict:
+    cfg = json.loads((path / "train_config.json").read_text())
+    p, ds = cfg["policy"], cfg["dataset"]
+    keys = ["type", "chunk_size", "n_action_steps", "temporal_ensemble_coeff", "use_vae", "kl_weight",
+            "optimizer_lr", "vision_backbone"]
+    return {"training job": cfg.get("job_name"), "training steps (total)": cfg.get("steps"),
+            "batch_size": cfg.get("batch_size"), "training seed": cfg.get("seed"),
+            "training dataset": f"{ds['repo_id']} (eval_split={ds.get('eval_split', 0.0)})",
+            "MLflow / W&B run id": (cfg.get("wandb") or {}).get("run_id"), **{k: p.get(k) for k in keys}}
+
+
+def layout_table(res: list[dict]) -> list[str]:
+    rows = [r for r in res if (r.get("layout") or {}).get("vials")]
+    if not rows:
+        return []
+    names = sorted({v["name"] for r in rows for v in r["layout"]["vials"]})
+    out = ["| Episode | Success | Rack centre x, y (m) / yaw | " + " | ".join(names) + " |",
+           "|---|---|---|" + "---|" * len(names)]
+    for r in rows:
+        lay = r["layout"]
+        rack = lay.get("rack")
+        rc = f"{rack['xy'][0]:.3f}, {rack['xy'][1]:.3f} / {rack['yaw_deg']:.0f}°" if rack else ""
+        vials = {v["name"]: v for v in lay["vials"]}
+        cells = []
+        for n in names:
+            v = vials.get(n)
+            cells.append("" if v is None else f"{v['xy'][0]:.3f}, {v['xy'][1]:.3f} · {v['state']}"
+                         + (f" ({v['yaw_deg']:.0f}°)" if v["state"] == "lying" else "") + f" · {v.get('cap')}")
+        out.append(f"| {r['episode_index']} | {r['success']} | {rc} | " + " | ".join(cells) + " |")
+    return out
+
+
+def render_card(repo_id: str, root: Path, spec: dict, plots: list[Path], layout_plot: Path | None = None) -> str:
+    res = read_jsonl(root / "meta" / "eval_results.jsonl")
+    runs = read_jsonl(root / "meta" / "eval_runs.jsonl")
+    n_ok = sum(r["success"] for r in res)
+    s = [START, "## Evaluation run", ""]
+    s += [spec.get("summary", "Policy evaluation recorded with `lerobot_eval.py`: every episode, success or not."), "",
+          f"**Result: {n_ok}/{len(res)} episodes flagged successful** by the env's success termination.", ""]
+    if spec.get("result_notes"):
+        s += [spec["result_notes"], ""]
+    seeds = sorted({r["seed"] for r in res if r.get("seed") is not None} | {r["args"]["seed"] for r in runs if "seed" in r.get("args", {})})
+    if seeds:
+        s += [f"**Isaac Lab env seed: {', '.join(map(str, seeds))}** (`--seed`: sets `env_cfg.seed` and seeds Python, "
+              "NumPy and Torch before the env is created; the episodes are consecutive resets of that seeded env, "
+              "so domain randomization and the start layouts below follow from it).", ""]
+    policy = spec.get("policy") or (policy_from_checkpoint(Path(spec["policy_path"])) if spec.get("policy_path") else None)
+    if policy:
+        s += ["### Policy", "", table(policy), ""]
+    if spec.get("server_command"):
+        s += ["### Policy server", "", "```bash", spec["server_command"], "```", ""]
+        if spec.get("server_params"):
+            s += [table(spec["server_params"]), ""]
+    for run in runs:  # recorded by lerobot_eval.py
+        s += [f"### Eval run `{run['eval_run']}` (started {run['started_at']}, first episode {run['first_episode_index']})", "",
+              "Command, as recorded:", "", "```bash", run["command"], "```", "",
+              "Resolved at run time:", "", table(run["resolved"]), "",
+              f"Code version: `{run.get('code_version') or 'unknown'}`; GPU: `{run.get('gpu')}`; "
+              f"versions: `{json.dumps(run.get('versions'))}`", "",
+              "<details><summary>All argument values</summary>", "", table(run["args"]), "", "</details>", ""]
+    if not runs:  # older datasets: documented by hand in the spec
+        for title, key in [("Code", "code"), ("Environment", "environment")]:
+            if spec.get(key):
+                s += [f"### {title}", "", table(spec[key]), ""]
+        if spec.get("eval_command"):
+            s += ["### Eval client (Isaac Lab)", "", "```bash", spec["eval_command"], "```", ""]
+        if spec.get("eval_params"):
+            s += ["All parameter values, including defaults that were not passed:", "", table(spec["eval_params"]), ""]
+    s += ["### Per-episode results", "",
+          "| Episode | Success | Terminated | Truncated | Env steps | Duration (s) | Action horizon | Run |",
+          "|---|---|---|---|---|---|---|---|"]
+    s += [f"| {r['episode_index']} | {r['success']} | {r['terminated']} | {r['truncated']} | {r['env_steps']} | "
+          f"{r['duration_s']} | {r.get('action_horizon')} | {r.get('eval_run', '')} |" for r in res]
+    s += ["", "Per-episode metadata is in [meta/eval_results.jsonl](meta/eval_results.jsonl); run parameters in "
+          "`meta/eval_runs.jsonl`; every predicted chunk in `meta/eval_predictions/`."]
+    lt = layout_table(res)
+    if lt or layout_plot:
+        s += ["", "### Scene layouts (start of each episode)", "",
+              "Recorded at the first policy query (env step 10, after the vials settle). Env frame, metres: +x away "
+              "from the robot over the table, +y the robot's left. Vial cells: centre x, y · state "
+              "(lying with its heading) · cap colour. A vial `in_rack` at the start can trigger a false success.", ""]
+        if layout_plot:
+            s += [f"![start layouts](https://huggingface.co/datasets/{repo_id}/resolve/main/plots/{layout_plot.name})", ""]
+        s += lt
+    elif res:
+        s += ["", "### Scene layouts", "", "Not recorded for this dataset (recorded by `lerobot_eval.py` since the "
+              "`layout` field was added to `eval_results.jsonl`)."]
+    if spec.get("notes"):
+        s += ["", "### Notes", ""] + [f"- {x}" for x in spec["notes"]]
+    if plots:
+        s += ["", "### Trajectories", "",
+              "Per joint: observed state (blue), executed action (red, dashed), every predicted chunk (thin green), "
+              "the executed part of each chunk (thick green), and a dotted line at each new prediction.", ""]
+        s += [f"![episode {p.stem}](https://huggingface.co/datasets/{repo_id}/resolve/main/plots/{p.name})" for p in plots]
+    s += [END]
+    return "\n".join(s)
+
+
+def update_card(repo_id: str, section: str):
+    from huggingface_hub import HfApi, hf_hub_download
+
+    card = Path(hf_hub_download(repo_id, "README.md", repo_type="dataset", force_download=True)).read_text()
+    if START in card:
+        card = card[: card.index(START)] + section + card[card.index(END) + len(END):]
+    elif "## Dataset Structure" in card:
+        card = card.replace("## Dataset Structure", section + "\n\n## Dataset Structure", 1)
+    else:
+        card += "\n\n" + section
+    HfApi().upload_file(path_or_fileobj=card.encode(), path_in_repo="README.md", repo_id=repo_id,
+                        repo_type="dataset", commit_message="Card: evaluation run parameters, commands, results, plots")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", required=True, type=Path, help="Local eval dataset (the --repo_root of lerobot_eval.py)")
+    ap.add_argument("--repo-id", required=True)
+    ap.add_argument("--card", type=Path, default=None, help="JSON with what the dataset can't know (see above)")
+    ap.add_argument("--private", action="store_true", help="Create the HF repo as private")
+    ap.add_argument("--tags", nargs="*", default=["eval", "so101", "isaac-lab", "sim"])
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--push", action="store_true", help="Push the dataset (with plots), then update the card")
+    mode.add_argument("--card-only", action="store_true", help="Upload only plots/ and the card section")
+    args = ap.parse_args()
+
+    spec = json.loads(args.card.read_text()) if args.card else {}
+    ds = validate(args.repo_id, args.root)
+    plots = plot_episodes(args.root, args.repo_id, args.root / "plots")
+    layout_plot = plot_layouts(args.root, args.repo_id, args.root / "plots")
+    section = render_card(args.repo_id, args.root, spec, plots, layout_plot)
+    if args.push:
+        ds.push_to_hub(private=args.private, tags=args.tags)  # uploads everything except images/, incl. plots/
+        update_card(args.repo_id, section)
+    elif args.card_only:
+        from huggingface_hub import HfApi
+
+        HfApi().upload_folder(folder_path=str(args.root / "plots"), path_in_repo="plots", repo_id=args.repo_id,
+                              repo_type="dataset", commit_message="Trajectory plots")
+        pred_dir = args.root / "meta" / "eval_predictions"
+        if pred_dir.exists():
+            HfApi().upload_folder(folder_path=str(pred_dir), path_in_repo="meta/eval_predictions",
+                                  repo_id=args.repo_id, repo_type="dataset", commit_message="Predicted chunks")
+        update_card(args.repo_id, section)
+    else:
+        print(section)
+        return
+    print(f"done: https://huggingface.co/datasets/{args.repo_id}")
+
+
+if __name__ == "__main__":
+    main()
