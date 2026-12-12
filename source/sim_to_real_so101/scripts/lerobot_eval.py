@@ -14,8 +14,15 @@
 # limitations under the License.
 import argparse
 import json
+import os
 import random
+import shlex
+import subprocess
+import sys
 import time
+from datetime import datetime, timezone
+from importlib import metadata
+from pathlib import Path
 from tqdm import tqdm
 
 from isaaclab.app import AppLauncher
@@ -105,6 +112,7 @@ import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import parse_env_cfg
 
 import sim_to_real_so101.tasks  # noqa: F401
+from sim_to_real_so101.utils.eval_scene import scene_layout
 from sim_to_real_so101.utils.keyboard import KeyboardControl
 from sim_to_real_so101.utils.lerobot_interface import (
     LeRobotSO101Interface,
@@ -116,6 +124,35 @@ def _t(x):
     return x.torch if hasattr(x, "torch") else x
 
 
+def code_version():
+    """`git describe --dirty` of this repo, else $SIM2REAL_CODE_VERSION, else None.
+
+    The Isaac container mounts only source/, outputs/ and datasets/, so there is no .git inside it. Pass the
+    version from the host instead: docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty) ...
+    """
+    repo = Path(__file__).resolve().parents[3]
+    try:
+        out = subprocess.run(
+            ["git", "-c", f"safe.directory={repo}", "-C", str(repo), "describe", "--always", "--dirty", "--abbrev=12"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.environ.get("SIM2REAL_CODE_VERSION")
+
+
+def package_versions():
+    versions = {"python": sys.version.split()[0]}
+    for name in ("isaaclab", "isaacsim", "lerobot", "torch"):
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            versions[name] = None
+    return versions
+
+
 class EvalEpisodeRecorder:
     """Records every evaluated episode of env 0 into one LeRobot dataset, success or not.
 
@@ -123,7 +160,20 @@ class EvalEpisodeRecorder:
     teleop datasets use, subsampled from the env rate to ``fps``. The outcome of each episode (success,
     steps, task, model, ...) goes to ``meta/eval_results.jsonl``. One LeRobotRecorder is the dataset
     writer: it encodes and saves queued episodes on a background thread.
+
+    Each invocation of this script also appends one line to ``meta/eval_runs.jsonl`` (written when its first
+    episode finishes): the exact command, every argument value, values resolved at run time (action horizon,
+    server policy type, episode length, ...), code and package versions, and the first episode index of the run.
+    Episodes in ``eval_results.jsonl`` point to it with ``eval_run``.
+
+    Every chunk the policy server returns (all of it, not only the executed part) is saved per episode to
+    ``meta/eval_predictions/episode_<index>.npz``: ``query_env_step`` (Q,) and ``chunks`` (Q, T, 6) in the
+    dataset's action units, at the env rate. Dataset frame = env step // ``record_every_n_env_steps``.
     """
+
+    PREDICTIONS_DIR = "eval_predictions"
+
+    RUNS_FILE = "eval_runs.jsonl"
 
     def __init__(self, env, iface, cameras, repo_id, repo_root, task, fps):
         from sim_to_real_so101.utils.lerobot_recorder import LeRobotRecorder
@@ -137,6 +187,9 @@ class EvalEpisodeRecorder:
                                       device="cpu", cameras=cameras, show_progress=False,
                                       meta_file="eval_results.jsonl", parallel_encoding=False)
         self.writer.init_dataset()
+        self.first_episode_index = int(self.writer.dataset.meta.total_episodes)  # > 0 when appending
+        self.run_info_fn = None  # callable returning this run's record for meta/eval_runs.jsonl
+        self._run_written = False
         self.queued = 0
         self.frames = None
         print(f"[RECORD] dataset {repo_root}, cameras {list(cameras)}, {fps} fps (every {self.stride} env steps)",
@@ -144,6 +197,31 @@ class EvalEpisodeRecorder:
 
     def start(self):
         self.frames = {"action": [], "state": [], **{c: [] for c in self.cameras}}
+        self.queries = []  # (env step, whole chunk) for every server query of this episode
+
+    def capture_prediction(self, step, chunk):
+        """Store a whole chunk the server returned at this env step."""
+        if self.frames is not None and chunk is not None:
+            self.queries.append((int(step), np.asarray(chunk, dtype=np.float32)))
+
+    def _write_predictions(self, episode_index, action_horizon):
+        if not self.queries:
+            return
+        path = Path(self.writer.dataset_root) / "meta" / self.PREDICTIONS_DIR / f"episode_{episode_index:06d}.npz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lengths = {c.shape[0] for _, c in self.queries}
+        t = max(lengths)
+        chunks = np.full((len(self.queries), t, 6), np.nan, np.float32)  # NaN-pad if a chunk was shorter
+        for i, (_, c) in enumerate(self.queries):
+            chunks[i, : c.shape[0]] = c
+        np.savez_compressed(
+            path,
+            query_env_step=np.array([s for s, _ in self.queries], np.int64),
+            chunks=chunks,
+            record_every_n_env_steps=np.int64(self.stride),
+            action_horizon=np.int64(action_horizon if action_horizon is not None else -1),
+            source=np.array("recorded"),
+        )
 
     def capture(self, obs, actions, step):
         """Store the observation the policy saw at this step and the action sent to the env."""
@@ -156,12 +234,25 @@ class EvalEpisodeRecorder:
         for c in self.cameras:
             self.frames[c].append(_t(obs["visual"][f"rgb_{c}"])[0][..., :3].to(torch.uint8).cpu().numpy())
 
+    def write_run(self):
+        """Append this run's record to meta/eval_runs.jsonl (once, by the time its first episode is queued)."""
+        if self._run_written or self.run_info_fn is None:
+            return
+        path = Path(self.writer.dataset_root) / "meta" / self.RUNS_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as fh:
+            fh.write(json.dumps(self.run_info_fn(), default=str) + "\n")
+        self._run_written = True
+        print(f"[RECORD] run parameters written to {path}", flush=True)
+
     def finish(self, meta):
+        self.write_run()
         f, self.frames = self.frames, None
         n = 0 if f is None else len(f["action"])
         if n == 0:
             print("[RECORD] episode not saved: no frames", flush=True)
             return
+        self._write_predictions(self.first_episode_index + self.queued, meta.get("action_horizon"))
         self.writer.episode_queue.put({
             "action_buffers": np.stack(f["action"]).astype(np.float32),
             "observation_buffer_tensor": np.stack(f["state"]).astype(np.float32),
@@ -194,6 +285,8 @@ class EvalEpisodeRecorder:
 
 def main():
     keyboard_control = KeyboardControl()
+    started_at = datetime.now(timezone.utc)
+    run_id = started_at.strftime("%Y%m%dT%H%M%SZ")
 
     # parse configuration
     env_cfg = parse_env_cfg(
@@ -268,8 +361,33 @@ def main():
         recorder = EvalEpisodeRecorder(env, robot_iface, cameras, args_cli.repo_id, args_cli.repo_root,
                                        args_cli.lang_instruction, args_cli.record_fps)
 
+        def run_record():
+            return {
+                "eval_run": run_id,
+                "started_at": started_at.isoformat(timespec="seconds"),
+                "command": shlex.join(["python", *sys.argv]),
+                "args": vars(args_cli),
+                "resolved": {
+                    "action_horizon": policy.action_horizon,
+                    "server_policy_type": policy.server_policy_type,
+                    "episode_length_s": env_cfg.episode_length_s,
+                    "env_step_dt": env.unwrapped.step_dt,
+                    "record_fps": recorder.fps,
+                    "record_every_n_env_steps": recorder.stride,
+                    "num_envs": env.unwrapped.num_envs,
+                    "device": str(env.unwrapped.device),
+                },
+                "code_version": code_version(),
+                "versions": package_versions(),
+                "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+                "first_episode_index": recorder.first_episode_index,
+            }
+
+        recorder.run_info_fn = run_record
+
     def episode_meta(success, terminated, truncated, steps):
         return {
+            "eval_run": run_id,
             "success": bool(success),
             "terminated": bool(terminated),
             "truncated": bool(truncated),
@@ -281,6 +399,7 @@ def main():
             "instruction": args_cli.lang_instruction,
             "model": args_cli.model_name,
             "action_horizon": policy.action_horizon,
+            "layout": layout,  # where the rack and vials were when the policy first saw the scene
         }
 
     # reset environment
@@ -297,6 +416,7 @@ def main():
     )
 
     step = 0
+    layout = None
     num_episodes = 0
     num_successes = 0
     success_rate = 0.0
@@ -319,8 +439,16 @@ def main():
                 actions[:] = initial_action
 
             else:
+                if step == 10:  # the vials have settled; the policy is about to see the scene for the first time
+                    try:
+                        layout = scene_layout(env.unwrapped)
+                    except Exception as e:  # documenting the scene must never stop an eval
+                        layout = {"error": repr(e)}
+                        print(f"[WARN]: scene layout not recorded: {e!r}", flush=True)
                 joint_positions = obs["policy"]["joint_pos_obs"][0].clone()
                 actions[:] = policy.get_action(joint_positions, obs["visual"], log=True)
+                if recorder is not None:
+                    recorder.capture_prediction(step, policy.pop_new_chunk())
 
             if recorder is not None:
                 recorder.capture(obs, actions, step)
@@ -360,6 +488,7 @@ def main():
                 if recorder is not None:
                     recorder.start()
                 step = 0
+                layout = None
 
                 continue
 
@@ -378,6 +507,7 @@ def main():
                 if recorder is not None:
                     recorder.start()
                 step = 0
+                layout = None
                 continue
 
             if num_episodes >= args_cli.num_episodes:

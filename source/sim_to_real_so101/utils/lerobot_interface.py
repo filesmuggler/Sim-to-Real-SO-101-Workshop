@@ -322,6 +322,8 @@ class GR00TRemotePolicy:
         self._port = port
         # None = pick from the server's first reply, see _resolve_action_horizon()
         self._action_horizon = action_horizon
+        self._server_policy_type = None  # e.g. "act", from the server's first reply (None if it doesn't say)
+        self.new_chunk = None  # whole chunk (T, 6) of the last server query, real-robot units; see pop_new_chunk()
         self._lang_instruction = lang_instruction
         self._action_queue: deque = deque()
         self._client = None
@@ -337,10 +339,16 @@ class GR00TRemotePolicy:
     def action_horizon(self) -> int | None:
         return self._action_horizon
 
+    @property
+    def server_policy_type(self) -> str | None:
+        return self._server_policy_type
+
     def _resolve_action_horizon(self, info: dict) -> None:
+        policy_type = info.get("policy") if isinstance(info, dict) else None
+        if self._server_policy_type is None:
+            self._server_policy_type = policy_type
         if self._action_horizon is not None:
             return
-        policy_type = info.get("policy") if isinstance(info, dict) else None
         self._action_horizon = self.DEFAULT_ACTION_HORIZON.get(policy_type, self.FALLBACK_ACTION_HORIZON)
         print(f"[INFO]: Server policy '{policy_type or 'unknown'}': executing {self._action_horizon} env steps per "
               f"query (set --action_horizon to override)")
@@ -456,6 +464,18 @@ class GR00TRemotePolicy:
     # Public API
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _chunk_array(action_chunk: dict) -> np.ndarray:
+        """The whole server chunk as a (T, 6) array: 5 arm joints + gripper, real-robot units."""
+        return np.concatenate(
+            [np.asarray(action_chunk["single_arm"])[0], np.asarray(action_chunk["gripper"])[0]], axis=-1
+        ).astype(np.float32)
+
+    def pop_new_chunk(self) -> np.ndarray | None:
+        """The whole chunk returned by the server since the last call (None if no query happened)."""
+        chunk, self.new_chunk = self.new_chunk, None
+        return chunk
+
     def get_action(
         self, joint_positions: torch.Tensor, visual_obs: dict, log: bool = False
     ) -> torch.Tensor:
@@ -477,6 +497,7 @@ class GR00TRemotePolicy:
             model_input = self._sim_obs_to_groot_inputs(joint_positions, visual_obs)
             action_chunk, info = self._client.get_action(model_input)
             self._resolve_action_horizon(info)
+            self.new_chunk = self._chunk_array(action_chunk)
             decoded = self._decode_action_chunk(action_chunk)
             self._action_queue.extend(decoded)
 
