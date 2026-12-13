@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scene layout of the vials-to-rack tasks, for documenting eval episodes (where everything started).
+"""Scene layout of the vials-to-rack tasks, for documenting episodes (where everything started and ended).
 
-Positions are in the env frame, in metres: +x away from the robot over the table, +y to the robot's left,
-z up from the env origin. Yaw is in degrees around +z (0 = +x).
+``frame="env"`` (default): positions in the env frame, in metres: +x away from the robot over the table, +y to
+the robot's left, z up from the env origin. ``frame="robot"``: the same axes, with the origin on the arm's base
+yaw axis (the robot is never turned in these tasks), and per object its distance from that axis (``dist``, m)
+and bearing around it (``bearing_deg``: 0 straight ahead, + towards the robot's left). Yaw is in degrees around
++z (0 = +x).
 """
 from __future__ import annotations
 
@@ -35,7 +38,35 @@ def _cap_color(env, name: str, env_id: int) -> str | None:
     return min(VIAL_CAP_COLORS, key=lambda k: sum((a - b) ** 2 for a, b in zip(VIAL_CAP_COLORS[k], c)))
 
 
-def scene_layout(env, env_id: int = 0) -> dict:
+# The base's yaw axis sits this far from the robot's root in x and y (SO-101 USD; as in mdp/resets.py)
+YAW_AXIS_OFFSET = (0.023, 0.021)
+
+
+def robot_yaw_axis_xy(env, env_id: int = 0) -> tuple[float, float]:
+    """The arm's base yaw axis, in the env frame (m)."""
+    origin = _t(env.scene.env_origins)[env_id].cpu()
+    root = _t(env.scene["robot"].data.root_pos_w)[env_id].cpu() - origin
+    return float(root[0]) + YAW_AXIS_OFFSET[0], float(root[1]) + YAW_AXIS_OFFSET[1]
+
+
+def to_robot_frame(layout: dict, axis_xy: tuple[float, float]) -> dict:
+    """An env-frame layout (from :func:`scene_layout`) in the robot frame (see the module docstring)."""
+    ax, ay = axis_xy
+
+    def move(o):
+        if o is None:
+            return None
+        x, y = o["xy"][0] - ax, o["xy"][1] - ay
+        return {**o, "xy": [round(x, 4), round(y, 4)], "dist": round(math.hypot(x, y), 4),
+                "bearing_deg": round(math.degrees(math.atan2(y, x)), 1)}
+
+    return {**layout, "frame": "robot (m): origin on the base yaw axis, +x ahead, +y robot's left",
+            "robot_base": None if layout.get("robot_base") is None else
+            {"xy": [round(layout["robot_base"]["xy"][0] - ax, 4), round(layout["robot_base"]["xy"][1] - ay, 4)]},
+            "rack": move(layout.get("rack")), "vials": [move(v) for v in layout["vials"]]}
+
+
+def scene_layout(env, env_id: int = 0, frame: str = "env") -> dict:
     """Rack and vial poses of one env: {"rack": {...} | None, "vials": [{...}, ...]}.
 
     rack: ``name``, ``xy`` (centre of its square footprint), ``z`` (origin), ``yaw_deg``.
@@ -76,5 +107,10 @@ def scene_layout(env, env_id: int = 0) -> dict:
     if "robot" in names:
         B = _T(_t(env.scene["robot"].data.root_pose_w)[env_id].cpu())
         robot = {"xy": [round(float(B[0, 3] - origin[0]), 4), round(float(B[1, 3] - origin[1]), 4)]}
-    return {"frame": "env (m): +x away from the robot, +y robot's left", "robot_base": robot, "rack": rack,
-            "vials": vials}
+    layout = {"frame": "env (m): +x away from the robot, +y robot's left", "robot_base": robot, "rack": rack,
+              "vials": vials}
+    if frame == "robot":
+        return to_robot_frame(layout, robot_yaw_axis_xy(env, env_id))
+    if frame != "env":
+        raise ValueError(f"frame must be env or robot, not {frame!r}")
+    return layout
