@@ -41,6 +41,31 @@ ORDINALS = ("first", "second", "third", "fourth", "fifth")
 REF_TYPES = ("color", "ordinal", "nearest", "reorient")
 
 
+def reference_text(ref_type: str, cap: str | None = None, k: int | None = None, side: str | None = None) -> str:
+    """The words naming a vial, by reference type (``k``: 0-based ordinal counted from ``side``)."""
+    if ref_type == "only":
+        return "the vial"
+    if ref_type == "color":
+        return f"the vial with the {cap} cap"
+    if ref_type == "ordinal":
+        return f"the {ORDINALS[k]} vial from the {side}"
+    if ref_type == "nearest":
+        return "the vial nearest the robot"
+    if ref_type == "reorient":
+        return "the vial that needs reorienting"
+    if ref_type == "generic":
+        return "a vial"
+    raise ValueError(f"unknown reference type {ref_type!r}")
+
+
+def put_task(text: str) -> str:
+    return f"Put {text} in the rack"
+
+
+def reorient_task(text: str) -> str:
+    return f"Reorient {text}"
+
+
 def _target(scene):
     return next(v for v in scene["vials"] if v["name"] == scene["target"])
 
@@ -86,7 +111,7 @@ class EpisodeLabels:
             task = l.reorient_task if reorient else l.task
         else:
             ref, text = self._reference(scene)
-            task = f"Reorient {text}" if reorient else f"Put {text} in the rack"
+            task = reorient_task(text) if reorient else put_task(text)
         if task != self.task:
             self.segments.append({"phase": phase, "task": task, "ref": ref, "frame": frame, "scene": scene})
             self.task = task
@@ -112,7 +137,7 @@ class EpisodeLabels:
             # no longer unambiguous (the vial was moved, or the others): draw again among the valid ones
             self.ref_type = "only" if "only" in refs else (self.rng.choice(sorted(refs)) if refs else "generic")
         if self.ref_type == "generic":
-            return "generic", "a vial" if len(scene["vials"]) > 1 else "the vial"
+            return "generic", reference_text("generic") if len(scene["vials"]) > 1 else reference_text("only")
         return self.ref_type, refs[self.ref_type]
 
     def meta(self) -> dict:
@@ -155,22 +180,22 @@ class InstructionLabeler:
         vials = scene["vials"]
         t = _target(scene)
         if len(vials) == 1:
-            return {"only": "the vial"}
+            return {"only": reference_text("only")}
         refs = {}
         caps = [v.get("cap") for v in vials]
         if t.get("cap") and caps.count(t["cap"]) == 1:
-            refs["color"] = f"the vial with the {t['cap']} cap"
+            refs["color"] = reference_text("color", cap=t["cap"])
         order = self.left_to_right(vials)
         if order is not None and len(order) <= len(ORDINALS):
             k = order.index(t["name"]) if side == "left" else len(order) - 1 - order.index(t["name"])
-            refs["ordinal"] = f"the {ORDINALS[k]} vial from the {side}"
+            refs["ordinal"] = reference_text("ordinal", k=k, side=side)
         dists = [v.get("robot_dist") for v in vials]
         if all(d is not None for d in dists):
             others = [v["robot_dist"] for v in vials if v["name"] != t["name"]]
             if t["robot_dist"] + self.min_gap_dist <= min(others):
-                refs["nearest"] = "the vial nearest the robot"
+                refs["nearest"] = reference_text("nearest")
         if t.get("regrasp") and sum(bool(v.get("regrasp")) for v in vials) == 1:
-            refs["reorient"] = "the vial that needs reorienting"
+            refs["reorient"] = reference_text("reorient")
         return refs
 
     def all_references(self, scene) -> dict[str, dict[str, str]]:
