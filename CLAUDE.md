@@ -1,0 +1,63 @@
+# CLAUDE.md
+
+This is a fork of NVIDIA's SO-101 sim-to-real workshop, ported to Isaac Lab 3.0. The Isaac Lab extension
+`sim_to_real_so101` (in `source/`) has the SO-101 vial-to-rack tasks, a scripted IK agent for demonstrations,
+LeRobot recording, and policy evaluation in sim. `docker/real/` holds the real-robot container. Training and
+MLOps (MLflow, S3, the GPU instance) live in the sibling repo `merry-n-pippin-training`.
+
+## Task router: read these first
+
+| When you work on | Code | Read |
+|---|---|---|
+| Container, drivers, Python env, dependency pins | `docker/sim/`, `docker/utils.sh` | `docs/docker-and-environment.md` |
+| Isaac Lab 3.0 API changes (xyzw quaternions, `ProxyArray`, launcher) | anywhere in `source/` | `docs/isaac-lab-3-port.md` |
+| Task and env configs, resets, randomization | `tasks/*_env_cfg.py`, `mdp/` | `docs/domain-randomization.md` |
+| Scripted demos, multi-env, IK | `scripts/ik_pick_place_agent.py`, `utils/vial_pick_place.py`, `utils/so101_kinematics.py`, `utils/multi_env_render.py` | `docs/ik-pick-place.md` |
+| Recording datasets, relabeling, pushing to the Hub | `utils/lerobot_recorder.py`, `scripts/lerobot_agent.py`, `scripts/lerobot_push_dataset.py`, `scripts/relabel_dataset.py`, `utils/vial_instructions.py` | `docs/recording-and-upload.md` |
+| Policy eval in sim, eval datasets and cards | `scripts/lerobot_eval.py`, `utils/eval_scene.py`, `scripts/eval_push.py`, `scripts/eval_predictions_offline.py`, `gr00t_client/` | `docs/policy-evaluation.md` |
+| Real robot: calibration, control, eval rollout | `docker/real/scripts/` | `docker/README.md` |
+
+Paths in the Code column are relative to `source/sim_to_real_so101/` unless they start with `docker/`.
+
+## Running things
+
+- Sim code runs inside the `teleop` container (`docker/README.md`) with `/usr/local/bin/python`, the Isaac Lab
+  wrapper. Plain `python` fails with "Isaac Sim not found". There is no `--headless` flag: runs are headless
+  unless `--visualizer` is given.
+- Host-side tools (`eval_push.py`, `eval_predictions_offline.py`) need LeRobot, `huggingface_hub` and matplotlib.
+  The container writes `outputs/` as root, so `chown` the run folder before writing to it from the host.
+- After any change to tasks, `mdp/` or `utils/`, run the smoke test over all eight tasks (command in
+  `docs/README.md`). Every task must print `SMOKE DONE`.
+- Lint: `flake8` with the repo's `.flake8` (line length 120).
+
+## Rules
+
+- **Every eval is reproducible from its card.** Launch with
+  `-e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12)`. Record with `--repo_id/--repo_root`,
+  push with `eval_push.py --card card.json --push`, then run `/eval-check`. The card needs:
+  - the commands and every parameter value
+  - the env seed
+  - per-episode layouts
+  - predicted chunks and trajectory plots
+  - checkpoint and training details
+  - results
+
+  An eval is only comparable with another if task, seed, episode count, episode length and action horizon
+  match, or the card says why they differ.
+- **Check successes.** A vial can spawn in the rack and trigger a false success. Before counting a success,
+  check the episode's `layout` for `in_rack` and watch the video.
+- **Lessons go in the matching `docs/<area>.md`** as symptom → cause → fix, with the exact error text.
+  New areas get a page and a row in `docs/README.md`.
+- **Plans go in Notion, not the repo.** Plans, designs, backlogs and acceptance criteria belong in the
+  project's Notion Tasks database. `docs/` is for how things work and how to run them.
+- **This repo is public.** No account ids, instance ids, IPs, key paths, tokens or private links in tracked
+  files. The HF token stays on the host (`~/.cache/huggingface/token`), never in the image.
+- **Scratch work goes in `.local/`**, which is gitignored. Never put probes in `source/` or `scripts/`.
+- Work goes on a branch and is merged through a PR. Commit subjects follow `Area: what changed`, e.g.
+  `IK agent: ...`, `lerobot_eval: ...`, `Docs: ...`.
+
+## Skills for this project
+
+- `/grill-task SIM2R-NN`: stress-test a Notion task's plan before a run.
+- `/eval-check outputs/<run>`: check that an eval dataset and its HF card document the run.
+- `/improve-setup`: end-of-session retro that turns corrections into memory, this file or docs.
