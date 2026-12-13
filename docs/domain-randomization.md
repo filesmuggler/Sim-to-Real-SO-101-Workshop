@@ -22,7 +22,7 @@ so you know what a recorded or evaluated episode can vary in. Values are taken f
 | Event | What changes | Range |
 |---|---|---|
 | `reset_set_robot_visual_material` | Robot color (`ROBOT_COLORS`) | orange, teal, white, black |
-| `reset_vial_cap_color` | Each vial's cap color, chosen independently (`VIAL_CAP_COLORS`) | blue, pink |
+| `reset_vial_cap_color` | Each vial's cap color, chosen independently (`VIAL_CAP_COLORS`) | blue, pink, red |
 | `reset_sky_light` | HDRI dome light: texture (random `.exr` from `assets/hdri`), exposure, color temperature, yaw (per-texture range from `yaw_mapping.yaml`) | exposure −4 to +3 EV, 2500–9500 K |
 | `reset_mat_rotation` | Mat yaw (not in no-walls) | ±0.3 rad (±17°) |
 | `reset_vials_setup` (random layout, replaces the fixed one) | Rack centre, measured from the base's yaw axis | 22–29 cm out, bearing ±1.3 rad (±75°) from +x, any yaw, all corners on the table |
@@ -73,6 +73,7 @@ The caps are 3D-printed in blue and pink filament. `VIAL_CAP_COLORS` in `mdp/res
 |---|---|---|---|
 | `blue` | (0.122, 0.322, 0.814) | `#1f52d0` | The cap color authored in `Vial_opaque.usda`. Non-DR tasks always show this. |
 | `pink` | (0.814, 0.122, 0.468) | `#d01f77` | Same HSV saturation (0.851) and brightness (0.814) as the blue, hue moved from 222.6° to 330°. |
+| `red` | (0.814, 0.122, 0.122) | `#d01f1f` | The same, hue 0°. Added 2026-12-13 for the next data collection; real red caps are still to be printed. |
 
 How it works: the event sets `inputs:diffuse_color_constant` on `<vial>/Looks/Vial_cap/Shader` (OmniPBR), the same
 way robot color randomization sets the robot's material.
@@ -85,6 +86,19 @@ To change it:
 
 Verified on 2026-12-06: over 8 resets of `Vials-To-Rack-DR` the caps came out all blue, all pink and mixed.
 `Vials-To-Rack` stayed all blue. Pink renders correctly in the external D455 camera.
+
+Checked on 2026-12-13 (`-NoWalls-DR`, blue, pink and red caps side by side, hue and saturation of the cap pixels
+in the external D455 image):
+
+| Sky light | Red | Pink | Blue |
+|---|---|---|---|
+| The scene's own exposure (-1.7), 2,500 / 6,500 / 9,500 K | 2° / 0.71 | 327–330° / 0.64–0.71 | 216° / 0.60–0.63 |
+| Exposure 3 (the top of the range), 2,500 K | 28° / 0.72 (orange) | 6° / 0.41 (looks red) | 28° / 0.16 (grey) |
+| Exposure 3, 6,500 / 9,500 K | 10–12° / 0.38 | 318–320° / 0.30 | 210° / 0.17 |
+
+The lightbox lamp dominates unless the sky is near the top of its exposure range, so the colour temperature
+barely shows. At the bright, warm corner of the range the three caps stay distinct from each other, but a pink
+cap looks like a red one in normal light, so colour names hold only relative to the other caps in the image.
 
 ## Lessons learned
 

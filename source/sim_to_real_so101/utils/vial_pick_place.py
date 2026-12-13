@@ -93,9 +93,14 @@ class PickPlaceCfg:
     rack_moved_tol: float = 0.003  # m, horizontal
     rack_turned_tol_deg: float = 2.0
     # which vial to move next: "heuristic" (straight-down-pickable ones first, then the closest) or "random"
-    # (uniform over the vials left, so a dataset's target isn't predictable from the layout)
+    # (uniform over the vials left, so a dataset's target isn't predictable from the layout). A controller given a
+    # target_fn asks it instead (see VialPickPlaceController).
     target_order: str = "heuristic"
     target_seed: int | None = None  # seed of the "random" order (plus the env id); None: not reproducible
+    # after placing a vial, move back to the home pose and hold before the vial's episode ends, so every recorded
+    # episode starts and ends at home (off: the episode ends at lift-off above the rack, the old behaviour)
+    return_home: bool = True
+    home_hold_s: float = 0.5
     # attach a scene snapshot (see VialPickPlaceController.scene_snapshot) to the "phase" events, for language labels
     describe_scene: bool = False
     label_camera: str = "camera_external_D455"  # the camera whose image left/right the snapshot reports
@@ -117,10 +122,18 @@ def _T(pose7: torch.Tensor) -> torch.Tensor:
 
 class VialPickPlaceController:
     """Generator-driven state machine. Call :meth:`reset` after ``env.reset()``, then
-    :meth:`step` once per ``env.step`` to get the next action (shape ``(1, 6)``)."""
+    :meth:`step` once per ``env.step`` to get the next action (shape ``(1, 6)``).
+
+    ``target_fn(controller, candidates)`` chooses the vials from outside (a dataset generator): it is called
+    before each new vial with the names of the vials lying on the table that can be tried now, and returns the
+    one to move, optionally with a dict that is attached to the vial's ``("start", ...)`` event (for example
+    the requested instruction), or None to end the scene. The controller moves exactly that vial. If the vial
+    can't be moved (out of reach, no free spot for its regrasp, or not placed after ``max_attempts``), its
+    episode is discarded and ``target_fn`` is asked again.
+    """
 
     def __init__(self, env, vials=("vial_1", "vial_2", "vial_3"), rack="rack_left", cfg: PickPlaceCfg | None = None,
-                 max_vials: int | None = None, env_id: int = 0):
+                 max_vials: int | None = None, env_id: int = 0, target_fn=None):
         import isaaclab.sim as sim_utils
 
         self.env = env.unwrapped
@@ -129,6 +142,8 @@ class VialPickPlaceController:
         self.vial_names = list(vials)
         self.rack_name = rack
         self.max_vials = max_vials
+        self.target_fn = target_fn
+        self.scene_seed: int | None = None
         seed = None if self.cfg.target_seed is None else self.cfg.target_seed + env_id
         self._rng = random.Random(seed)  # target choice with cfg.target_order == "random"
         self.robot = self.env.scene["robot"]
@@ -301,7 +316,13 @@ class VialPickPlaceController:
             print(f"[PICKPLACE{tag}] {msg}", flush=True)
 
     # ------------------------------------------------------------------ public API
-    def reset(self):
+    def reset(self, scene_seed: int | None = None):
+        """Start a new scene (after its env was reset). With ``scene_seed``, the "random" target order restarts
+        from it, so a scene's targets don't depend on the scenes before it."""
+        if scene_seed is not None:
+            self._rng = random.Random(scene_seed)
+        self.scene_seed = scene_seed
+        self._request: dict | None = None  # what target_fn attached to the current vial
         self.q_cmd = None
         self.jaw_cmd = JAW_CLOSED
         self.bias = torch.zeros(5, dtype=D)
@@ -311,8 +332,10 @@ class VialPickPlaceController:
         self.skipped: dict[str, str] = {}
         self.attempts: dict[str, int] = {}
         # Per-vial episode boundaries for dataset recording, consumed by the caller after each step:
-        # ("start", vial) when a vial's first attempt begins, ("success", vial) once it is placed,
-        # ("discard", vial, reason) when it is given up on after an attempt. Retries stay in the episode.
+        # ("start", vial, info) when a vial's first attempt begins (info: pick_index, the number of vials placed
+        # in this scene before it; vials_off_rack; request, what target_fn attached), ("success", vial, info) once
+        # it is placed (and, with cfg.return_home, the arm is back home; info: attempts), ("discard", vial, reason)
+        # when it is given up on after an attempt. Retries stay in the episode.
         # Inside an episode, ("phase", vial, "reorient", scene) as the regrasp (tilted pick and set-down) begins and
         # ("phase", vial, "place", scene) as the straight-down pick and insert begins; the recorder can label them
         # apart. scene is a scene_snapshot() with cfg.describe_scene, else None.
@@ -790,6 +813,10 @@ class VialPickPlaceController:
         """Move every vial into the rack. A vial is only given up on when it is out of reach, not in a
         pickable state, or after cfg.max_attempts failed attempts; every attempt runs to completion."""
         yield from self._hold(30)
+        if self.cfg.return_home and float((self.q_home - self.q_cmd).abs().max()) > 1e-3:
+            # the env's reset pose isn't the home pose (it clips the arm): start every episode from home
+            yield from self._move_joints(self.q_home, 1.5, jaw_goal=JAW_CLOSED)
+            yield from self._hold(30)
         while True:
             if self.max_vials is not None and len(self.placed) >= self.max_vials:
                 break
@@ -804,6 +831,15 @@ class VialPickPlaceController:
             pool = [n for n in todo if n not in self._deferred] or todo
             if self._retry in todo:
                 name = self._retry
+            elif self.target_fn is not None:
+                lying = [n for n in pool if self._vial_state(n) == "lying"]
+                choice = self.target_fn(self, lying) if lying else None
+                if choice is None:
+                    self._log("no target requested, ending the scene")
+                    break
+                name, self._request = choice if isinstance(choice, tuple) else (choice, None)
+                if name not in lying:
+                    raise ValueError(f"target_fn chose {name!r}, not one of {lying}")
             elif self.cfg.target_order == "random":
                 name = self._rng.choice(sorted(pool))
             else:
@@ -823,7 +859,9 @@ class VialPickPlaceController:
                 continue
             self.attempts[name] = self.attempts.get(name, 0) + 1
             if self.attempts[name] == 1:
-                self._event("start", name)
+                off_rack = sum(not self._in_rack(n) for n in self.vial_names)
+                self._event("start", name, {"pick_index": len(self.placed), "vials_off_rack": off_rack,
+                                            "request": self._request if self.target_fn is not None else None})
             self._log(f"next: {name} -> slot {slot} (attempt {self.attempts[name]}/{self.cfg.max_attempts})")
             self._fail_kind = None
             self._attempt_steps, self._in_attempt = 0, True
@@ -837,7 +875,9 @@ class VialPickPlaceController:
                 self._in_attempt = False
             if ok or self._in_rack(name):
                 self.placed.append(name)
-                self._event("success", name)
+                if self.cfg.return_home:
+                    yield from self._go_home()
+                self._event("success", name, {"attempts": self.attempts[name]})
                 self._deferred.clear()  # the table has changed, spots may be free now
                 continue
             self.reserved_slots.discard(slot)
@@ -868,8 +908,14 @@ class VialPickPlaceController:
                   f"deepest tool-into-arm penetration (model) {self.max_self_penetration*1000:.1f} mm, "
                   f"rack moved at most {self.max_rack_shift[0]*1000:.1f} mm / {self.max_rack_shift[1]:.1f} deg "
                   f"during an episode, {self.rack_hits} episode(s) discarded for it")
+        if not (self.cfg.return_home and float((self.q_home - self.q_cmd).abs().max()) < 1e-3):
+            yield from self._move_joints(self.q_home, 1.5, jaw_goal=JAW_CLOSED)
+            yield from self._hold(30)
+
+    def _go_home(self):
+        """Back to the home pose with the jaw closed, then hold still for cfg.home_hold_s."""
         yield from self._move_joints(self.q_home, 1.5, jaw_goal=JAW_CLOSED)
-        yield from self._hold(30)
+        yield from self._hold(max(1, round(self.cfg.home_hold_s / self.env.step_dt)))
 
     def _recover(self):
         """After a failed attempt: let go, back off upwards, and return home."""

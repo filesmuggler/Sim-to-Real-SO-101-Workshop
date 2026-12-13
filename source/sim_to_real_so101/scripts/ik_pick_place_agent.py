@@ -26,6 +26,14 @@ isn't predictable from the layout:
         --repo_id local/so101_vials_scene --repo_root datasets/so101_vials_scene --task_name "Put the vial in the rack" \\
         --label_mode phase --instructions scene --target_order random
 
+Every scene has its own seed, --seed + --scene_seed_offset + the scene's number, from which its reset draws the
+layout, cap colours, lights, camera poses and robot colour: any scene can be reproduced on its own, with any
+--num_envs. For that, envs are reset one per step (see mdp.reseed_scene). After each placed vial the arm returns
+home and holds before the episode ends, so every episode starts and ends at home (--no_return_home: the old
+behaviour, ending at lift-off). Each saved episode gets a line in <repo_root>/meta/scene_labels.jsonl: scene,
+env, scene seed, pick index, attempts, the start and end layout in the robot frame, and its instruction; each
+invocation gets a line in meta/recording_runs.jsonl (command, arguments, code version).
+
 Look for "[PICKPLACE]" (controller) and "[RACK]" (the task's own success check) in the log.
 See docs/ik-pick-place.md for how it works.
 """
@@ -62,7 +70,14 @@ parser.add_argument("--max_steps", type=int, default=None,
                     help="Hard step cap per scene (default: none; a scene ends when every vial is placed or given up on).")
 parser.add_argument("--keep_terminations", action="store_true", default=False,
                     help="Keep the task's termination terms (the -Eval tasks time out after 7.5 s and end at the first placed vial).")
-parser.add_argument("--seed", type=int, default=101, help="Environment seed.")
+parser.add_argument("--seed", type=int, default=101,
+                    help="Base seed: scene k is seeded with --seed + --scene_seed_offset + k.")
+parser.add_argument("--scene_seed_offset", type=int, default=0,
+                    help="Added to every scene seed, to give a run its own seed range (e.g. 1000000 for validation).")
+parser.add_argument("--no_scene_seeds", action="store_true", default=False,
+                    help="Don't seed each scene (the old behaviour: one seed for the run, several envs may reset together).")
+parser.add_argument("--no_return_home", action="store_true", default=False,
+                    help="End each episode at lift-off above the rack instead of back at home (the old behaviour).")
 parser.add_argument("--max_attempts", type=int, default=3, help="Pick-and-place attempts per vial before it is given up on.")
 parser.add_argument("--max_attempt_s", type=float, default=120.0, help="Sim seconds per attempt before it is aborted.")
 parser.add_argument("--no_scene_avoidance", action="store_true", default=False,
@@ -105,8 +120,11 @@ simulation_app = app_launcher.app
 
 """Rest everything follows."""
 
+import json
 import os
+import random
 import time
+from collections import deque
 
 import gymnasium as gym
 import numpy as np
@@ -118,6 +136,8 @@ from isaaclab.utils import configclass
 from isaaclab_tasks.utils import parse_env_cfg
 
 import sim_to_real_so101.tasks  # noqa: F401
+from sim_to_real_so101.mdp.resets import seed_scenes_first
+from sim_to_real_so101.utils.eval_scene import scene_layout
 from sim_to_real_so101.utils.multi_env_render import (compensate_tiled_dof, partition_env_lights,
                                                        uninstance_env_visuals)
 from sim_to_real_so101.utils.vial_pick_place import PickPlaceCfg, VialPickPlaceController
@@ -161,6 +181,8 @@ class _AgentTerminationsCfg:
 def _configure(env_cfg):
     """Apply the command-line overrides to the task config."""
     env_cfg.seed = args_cli.seed
+    if not args_cli.no_scene_seeds:
+        seed_scenes_first(env_cfg.events)
     if getattr(env_cfg, "terminations", None) is not None and args_cli.keep_terminations:
         env_cfg.terminations.scene_done = TerminationTermCfg(func=_scene_done, time_out=False)
     else:
@@ -229,6 +251,7 @@ class VialEpisodeRecorder:
         from sim_to_real_so101.utils.lerobot_recorder import LeRobotRecorder
 
         u = env.unwrapped
+        self.env = u
         cameras = {}
         for key in u.scene.keys():
             if key.startswith("camera_"):
@@ -256,11 +279,30 @@ class VialEpisodeRecorder:
         self.first = [0] * n
         self.overflow = [False] * n
         self.labels = [None] * n  # per env: EpisodeLabels of the open episode
+        self.scene_info = [{} for _ in range(n)]  # per env: scene number and seed of the scene it runs
+        self.episode_info = [None] * n  # per env: metadata of the open episode
         self.queued = 0
+        self.retried = 0  # saved episodes with more than one attempt
         self.saved_frames = 0
         self.target = target  # stop after this many saved episodes (None: no limit)
         print(f"[RECORD] dataset {repo_root}, cameras {list(cameras)}, {fps} fps (every {self.stride} env steps), "
               f"{n} env(s)", flush=True)
+
+    def set_scene(self, i, scene, scene_seed):
+        self.scene_info[i] = {"scene": scene, "env_id": i, "scene_seed": scene_seed}
+
+    def write_run(self, record):
+        """Append this invocation's record to meta/recording_runs.jsonl."""
+        path = os.path.join(str(self.writer.dataset_root), "meta", "recording_runs.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def _layout(self, i):
+        try:
+            return scene_layout(self.env, i, frame="robot")
+        except Exception as e:  # noqa: BLE001 (documentation only, never stop a recording for it)
+            return {"error": repr(e)}
 
     def _tag(self, i):
         return f" env{i}" if len(self.active) > 1 else ""
@@ -278,7 +320,15 @@ class VialEpisodeRecorder:
                     self._drop(i, "a new episode started before it ended")
                 self.active[i], self.first[i], self.overflow[i] = vial, step, False
                 self.frames[i] = {"action": [], "state": [], "task": [], **{c: [] for c in self.cameras}}
-                self.labels[i] = self.labeler.episode()
+                info = ev[2] if len(ev) > 2 and isinstance(ev[2], dict) else {}
+                scene = self.scene_info[i]
+                # the episode's own label RNG: the same scene and pick get the same draw, whatever ran before
+                rng = (random.Random(f"{scene['scene_seed']}/{info.get('pick_index')}")
+                       if scene.get("scene_seed") is not None else None)
+                self.labels[i] = self.labeler.episode(request=info.get("request"), rng=rng)
+                self.episode_info[i] = {**scene, "pick_index": info.get("pick_index"),
+                                        "vials_off_rack": info.get("vials_off_rack"), "request": info.get("request"),
+                                        "layout_start": self._layout(i)}
                 print(f"[RECORD{self._tag(i)}] episode started: {vial}", flush=True)
             elif kind == "phase" and self.active[i] == vial:
                 before = self.labels[i].task
@@ -306,10 +356,13 @@ class VialEpisodeRecorder:
                     tasks = [self.task_name if t is None else t for t in f["task"]]
                     if any(t != self.task_name for t in tasks):
                         episode["tasks"] = tasks
-                    if self.labeler.instructions == "scene":
-                        episode["meta"] = {"vial": vial, **self.labels[i].meta()}  # -> meta/scene_labels.jsonl
+                    info = ev[2] if len(ev) > 2 and isinstance(ev[2], dict) else {}
+                    episode["meta"] = {  # -> meta/scene_labels.jsonl
+                        "vial": vial, **(self.episode_info[i] or {}), "attempts": info.get("attempts"),
+                        "instruction": tasks[0], "layout_end": self._layout(i), **self.labels[i].meta()}
                     self.writer.episode_queue.put(episode)
                     self.queued += 1
+                    self.retried += int((info.get("attempts") or 1) > 1)
                     self.saved_frames += n
                     progress = f"{self.queued}/{self.target}" if self.target else f"{self.queued}"
                     runs = []  # (task, frames) in order
@@ -325,7 +378,7 @@ class VialEpisodeRecorder:
 
     def capture(self, env, obs, actions, step):
         """Append this step's frame for every env that is recording (one GPU->CPU copy for all)."""
-        u = env.unwrapped
+        u = self.env
         if self.render_every > 1:
             if u._sim_step_counter % u.cfg.sim.render_interval:
                 return  # no new image this step
@@ -429,34 +482,68 @@ def main():
 
     pp_cfg = PickPlaceCfg(max_attempts=args_cli.max_attempts, max_attempt_s=args_cli.max_attempt_s,
                           avoid_scene=not args_cli.no_scene_avoidance, target_order=args_cli.target_order,
-                          target_seed=args_cli.seed,
+                          target_seed=args_cli.seed, return_home=not args_cli.no_return_home,
                           describe_scene=recorder is not None and args_cli.instructions == "scene")
     if args_cli.scenes is None and args_cli.num_dataset_episodes is None:
         n_scenes = n_envs
+    scene_seeds = not args_cli.no_scene_seeds
+    if scene_seeds and args_cli.keep_terminations:
+        print("[WARNING]: --keep_terminations: an env the task itself resets gets an unseeded scene", flush=True)
+    if recorder is not None:
+        from sim_to_real_so101.utils.run_info import run_record
+
+        recorder.write_run(run_record(args_cli, first_episode_index=recorder.writer.dataset.meta.total_episodes,
+                                      num_envs=n_envs, scene_seed_first=args_cli.seed + args_cli.scene_seed_offset,
+                                      env_step_dt=u.step_dt, return_home=pp_cfg.return_home))
     # reset inside inference mode: the task's grasp/placement terms keep state tensors that were
     # created during env.step() (inference mode) and are updated in place on reset
     with torch.inference_mode():
         obs, _ = env.reset()
     u._agent_scene_done = torch.zeros(n_envs, dtype=torch.bool, device=u.device)
+    u.scene_seeds = {}  # env id -> seed of the scene its reset in this step starts (read by mdp.reseed_scene)
     ctrls = [VialPickPlaceController(env, max_vials=args_cli.max_vials, cfg=pp_cfg, env_id=i) for i in range(n_envs)]
     robot = u.scene["robot"]
     hold = _t(robot.data.default_joint_pos)[:, :6].clone()  # action of an env that has no scene to run
-    started = min(n_envs, n_scenes)
-    active = [i < started for i in range(n_envs)]  # env is running a scene
-    scene_of = list(range(n_envs))  # scene number each env is running
+    # each env is "running" a scene, "waiting" for its reset (one env is reset per step, so that each scene can be
+    # seeded on its own), or "idle" (no more scenes wanted)
+    state = ["idle"] * n_envs
+    queue = deque()  # waiting envs, in the order their scenes ended
+    claimed = min(n_envs, n_scenes)  # scenes started or promised to a waiting env
+    started = 0  # scenes started: the next scene's number
+    scene_of = [None] * n_envs  # scene number each env is running
     scene_step = [0] * n_envs
     scene_t0 = [time.time()] * n_envs
-    if n_envs > 1:
-        for i in range(started):
-            print(f"[INFO]: scene {i} started in env{i}", flush=True)
+
+    def scene_seed(k):
+        return args_cli.seed + args_cli.scene_seed_offset + k
+
+    def start_scene(i, seeded):
+        """Env i (just reset) runs the next scene."""
+        nonlocal started
+        scene_of[i], started = started, started + 1
+        scene_step[i], scene_t0[i] = 0, time.time()
+        seed = scene_seed(scene_of[i]) if seeded else None
+        ctrls[i].reset(scene_seed=seed)
+        if recorder is not None:
+            recorder.set_scene(i, scene_of[i], seed)
+        state[i] = "running"
+        if n_envs > 1 or seeded:
+            print(f"[INFO]: scene {scene_of[i]} started in env{i}" + (f", seed {seed}" if seeded else ""), flush=True)
+
+    for i in range(claimed):
+        if scene_seeds:
+            state[i] = "waiting"
+            queue.append(i)
+        else:
+            start_scene(i, False)
     n_done, total_placed, step, env_steps = 0, 0, 0, 0
     t_start = t_report = time.time()
     placed_at_report, steps_at_report = 0, 0
     stop_reason = None
 
     def finish_scene(i, how):
-        """Log env i's finished scene; give it a new one if more are wanted. Returns whether it gets one."""
-        nonlocal n_done, total_placed, started
+        """Log env i's finished scene. Returns whether the env gets another one."""
+        nonlocal n_done, total_placed, claimed
         c = ctrls[i]
         n_done += 1
         total_placed += len(c.placed)
@@ -465,59 +552,67 @@ def main():
         print(f"[INFO]: scene {scene_of[i]}{tag} {how}: placed {c.placed}, skipped {skipped}, {scene_step[i]} steps, "
               f"{time.time() - scene_t0[i]:.0f} s wall, rack moved at most {c.max_rack_shift[0]*1000:.1f} mm / "
               f"{c.max_rack_shift[1]:.1f} deg during an episode", flush=True)
-        if started < n_scenes and not (recorder is not None and recorder.target_reached):
-            scene_of[i], started = started, started + 1
-            scene_step[i], scene_t0[i] = 0, time.time()
-            if n_envs > 1:
-                print(f"[INFO]: scene {scene_of[i]} started in env{i}", flush=True)
+        if claimed < n_scenes and not (recorder is not None and recorder.target_reached):
+            claimed += 1
             return True
-        active[i] = False
+        state[i] = "idle"
         return False
 
-    while simulation_app.is_running() and any(active):
+    while simulation_app.is_running() and any(s != "idle" for s in state):
         with torch.inference_mode():
             actions = hold.clone()
             for i, c in enumerate(ctrls):
-                if active[i]:
+                if state[i] == "running":
                     actions[i] = c.step()[0]
                     hold[i] = actions[i]
                     scene_step[i] += 1
                     if not c.done and args_cli.max_steps is not None and scene_step[i] >= args_cli.max_steps:
                         print(f"[WARNING]: scene {scene_of[i]} hit --max_steps {args_cli.max_steps} before finishing", flush=True)
                         c.done = True
-            # finished scenes: an env that gets a new scene is reset inside this env.step (termination term)
-            finished = [i for i, c in enumerate(ctrls) if active[i] and c.done]
-            renew = [i for i in finished if finish_scene(i, "done")]
+            finished = [i for i, c in enumerate(ctrls) if state[i] == "running" and c.done]
+            for i in finished:
+                if finish_scene(i, "done"):
+                    state[i] = "waiting"
+                    queue.append(i)
+            # the envs reset inside this env.step (termination term): one with scene seeds, so that the reset events
+            # draw from its own seed only; every waiting env without
+            renew = [queue.popleft()] if scene_seeds and queue else (list(queue) if not scene_seeds else [])
+            if not scene_seeds:
+                queue.clear()
+            u.scene_seeds = {i: scene_seed(started + k) for k, i in enumerate(renew)} if scene_seeds else {}
             u._agent_scene_done.zero_()
             u._agent_scene_done[renew] = True
             obs, _, terminated, truncated, _ = env.step(actions)
+            u.scene_seeds = {}
             # the task's own terminations (--keep_terminations) can also reset an env, mid-scene
             ended_by_env = [i for i in (terminated | truncated).nonzero().flatten().tolist()
-                            if i not in finished and active[i]]
+                            if i not in renew and state[i] == "running" and i not in finished]
             if recorder is not None:
                 for i, c in enumerate(ctrls):
                     recorder.handle(i, c.events, step)
-                for i in finished + ended_by_env:
-                    recorder.abort_open_episode(i)  # before capture: these envs' obs show the next scene
+                for i in finished + ended_by_env + renew:
+                    recorder.abort_open_episode(i)  # before capture: reset envs' obs show the next scene
                 recorder.capture(env, obs, actions, step)
         for c in ctrls:
             c.events.clear()
-        renew += [i for i in ended_by_env if finish_scene(i, "ended by the env")]
         for i in renew:
-            ctrls[i].reset()
+            start_scene(i, scene_seeds)
+        for i in ended_by_env:
+            if finish_scene(i, "ended by the env"):
+                start_scene(i, False)  # the env already reset it: a new, unseeded scene
         for i in finished + ended_by_env:
-            if not active[i]:
+            if state[i] == "idle":
                 hold[i] = _t(robot.data.joint_pos)[i, :6]
-        env_steps += len([i for i in range(n_envs) if active[i] or i in finished])
+        env_steps += len([i for i in range(n_envs) if state[i] == "running" or i in finished])
         if args_cli.frames_dir and step % args_cli.frames_every == 0:
-            _save_frame(obs, os.path.join(args_cli.frames_dir, f"s{scene_of[0]:03d}_{step:06d}.png"))
+            _save_frame(obs, os.path.join(args_cli.frames_dir, f"s{scene_of[0] or 0:03d}_{step:06d}.png"))
         if recorder is not None and recorder.target_reached:
             stop_reason = f"{recorder.queued} dataset episodes saved (--num_dataset_episodes)"
             break
         step += 1
         if time.time() - t_report > args_cli.report_s:
             dt = time.time() - t_report
-            placed_now = total_placed + sum(len(c.placed) for i, c in enumerate(ctrls) if active[i])
+            placed_now = total_placed + sum(len(c.placed) for i, c in enumerate(ctrls) if state[i] == "running")
             print(f"[INFO]: {time.time() - t_start:.0f} s: {n_done} scene(s) done, {placed_now} vials placed | last "
                   f"{dt:.0f} s: {(step - steps_at_report) / dt:.1f} steps/s, {3600 * (placed_now - placed_at_report) / dt:.0f} "
                   f"vials/h" + (f", {recorder.queued} episodes saved, writer backlog {recorder.backlog()}" if recorder else ""),
@@ -528,13 +623,15 @@ def main():
     if recorder is not None:
         recorder.abort_open_episodes()
     for i in range(n_envs):
-        if active[i]:
+        if state[i] == "running":
             total_placed += len(ctrls[i].placed)
     wall = time.time() - t_start
     print(f"[INFO]: placed {total_placed} vials in {n_done} finished scene(s) over {n_envs} env(s), {step} steps "
           f"({env_steps} env-steps), {wall:.0f} s wall: {step / max(wall, 1e-6):.1f} steps/s, "
           f"{3600 * total_placed / max(wall, 1e-6):.0f} vials/h", flush=True)
     if recorder is not None:
+        print(f"[RECORD] {recorder.retried} of {recorder.queued} saved episode(s) had a retry "
+              f"({100 * recorder.retried / max(recorder.queued, 1):.0f}%)", flush=True)
         recorder.wait_until_written()
         if recorder.labeler.mode == "phase" or recorder.labeler.instructions == "scene":
             # LeRobot lists each episode's tasks (meta/episodes) in set order; put them in the order they appear

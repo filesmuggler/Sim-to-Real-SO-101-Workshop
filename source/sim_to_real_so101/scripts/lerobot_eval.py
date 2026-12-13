@@ -14,14 +14,11 @@
 # limitations under the License.
 import argparse
 import json
-import os
 import random
 import shlex
-import subprocess
 import sys
 import time
 from datetime import datetime, timezone
-from importlib import metadata
 from pathlib import Path
 from tqdm import tqdm
 
@@ -114,6 +111,7 @@ from isaaclab_tasks.utils import parse_env_cfg
 import sim_to_real_so101.tasks  # noqa: F401
 from sim_to_real_so101.utils.eval_scene import scene_layout
 from sim_to_real_so101.utils.keyboard import KeyboardControl
+from sim_to_real_so101.utils.run_info import code_version, package_versions
 from sim_to_real_so101.utils.lerobot_interface import (
     LeRobotSO101Interface,
     GR00TRemotePolicy,
@@ -122,35 +120,6 @@ from sim_to_real_so101.utils.lerobot_interface import (
 
 def _t(x):
     return x.torch if hasattr(x, "torch") else x
-
-
-def code_version():
-    """`git describe --dirty` of this repo, else $SIM2REAL_CODE_VERSION, else None.
-
-    The Isaac container mounts only source/, outputs/ and datasets/, so there is no .git inside it. Pass the
-    version from the host instead: docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty) ...
-    """
-    repo = Path(__file__).resolve().parents[3]
-    try:
-        out = subprocess.run(
-            ["git", "-c", f"safe.directory={repo}", "-C", str(repo), "describe", "--always", "--dirty", "--abbrev=12"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if out.returncode == 0 and out.stdout.strip():
-            return out.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return os.environ.get("SIM2REAL_CODE_VERSION")
-
-
-def package_versions():
-    versions = {"python": sys.version.split()[0]}
-    for name in ("isaaclab", "isaacsim", "lerobot", "torch"):
-        try:
-            versions[name] = metadata.version(name)
-        except metadata.PackageNotFoundError:
-            versions[name] = None
-    return versions
 
 
 class EvalEpisodeRecorder:

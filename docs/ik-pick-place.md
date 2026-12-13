@@ -115,8 +115,11 @@ python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 5
   saved episode prints `[k/N]`. With both flags set, whichever limit comes first ends the run. The old
   `--episodes` flag still works as an alias for `--scenes`, with a warning, because it never counted dataset
   episodes.
-- **One dataset episode per vial.** An episode starts when the vial's first attempt starts and is saved once
-  the vial is in the rack.
+- **One dataset episode per vial, home to home.** An episode starts when the vial's first attempt starts, with
+  the arm at home, and is saved once the vial is in the rack and the arm is back home and has held still for
+  `PickPlaceCfg.home_hold_s` (0.5 s). So the next vial's episode, from the same scene, starts at home too, as
+  an eval episode does. `--no_return_home` ends episodes at lift-off above the rack instead (the old behaviour:
+  only a scene's first episode then started at home).
 - **Retries stay in.** A failed attempt, the recovery and the next attempt all stay in that vial's episode. A
   failed vial is retried straight away, so its episode is never interrupted by another vial.
 - **Given-up vials are discarded.** If a vial is given up on after an attempt (out of reach, out of attempts,
@@ -163,8 +166,8 @@ python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 5
   `--label_mode single`, the whole episode keeps the first instruction, "Put … in the rack".
 
   Each saved episode's vial, reference type, instructions (with their first frame) and scene snapshots are
-  appended to `<repo_root>/meta/scene_labels.jsonl`, keyed by `episode_index`. When the run ends, the agent
-  runs the `--mode order` fix (below) on the dataset itself.
+  appended to `<repo_root>/meta/scene_labels.jsonl`, keyed by `episode_index` (see "Episode metadata" below).
+  When the run ends, the agent runs the `--mode order` fix (below) on the dataset itself.
 
   **Use `--target_order random` with it.** By default the controller picks straight-down-pickable vials
   first, then the closest one. A policy could learn that order and ignore the instruction. `random` draws the
@@ -183,6 +186,61 @@ python -m sim_to_real_so101.scripts.ik_pick_place_agent --num_dataset_episodes 5
   per-frame labels unchanged. Add `--dry_run` to only report which episodes are out of order.
 
 The log shows each episode as `[RECORD] episode started / saved / discarded <vial>: <reason>`.
+
+### Episode metadata
+
+Every saved episode gets one line in `<repo_root>/meta/scene_labels.jsonl`, whatever `--instructions`:
+
+| Field | Meaning |
+|---|---|
+| `episode_index`, `vial` | The dataset episode and the vial it moves |
+| `scene`, `env_id`, `scene_seed` | The scene's number in the run, the env that ran it, and the seed it was reset with (below) |
+| `pick_index`, `vials_off_rack` | Vials placed in this scene before this one; vials not in the rack when the episode started |
+| `attempts` | Attempts it took (more than 1: the episode contains a miss, the recovery home and a retry) |
+| `instruction`, `ref_type`, `side`, `segments` | The task string(s), the reference type, the ordinal side, and per instruction its first frame and scene snapshot |
+| `request`, `request_ok` | What a target generator asked for (below), and whether that reference was valid |
+| `layout_start`, `layout_end` | Rack and vials when the episode started and when it was saved, in the robot frame: origin on the base yaw axis, +x ahead, +y the robot's left, with each object's distance and bearing from that axis ([utils/eval_scene.py](../source/sim_to_real_so101/utils/eval_scene.py)) |
+
+Each invocation also appends a line to `meta/recording_runs.jsonl`: the exact command, every argument, the
+first episode index, the scene seed range, the code version, package versions and GPU. The container has no
+`.git`: pass the version with `docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12)`.
+
+### Seeds: every scene on its own
+
+Scene `k` of a run is reset with seed `--seed + --scene_seed_offset + k`, so any scene can be reproduced on its
+own, with one env or many. The reset events draw from the global Python, NumPy and torch generators (CPU and
+CUDA), batched over the envs being reset; a run with one seed would give a scene that depends on every draw
+before it (how long earlier episodes ran, which envs reset together). So:
+
+- `mdp.reseed_scene` is added as the first reset term (`seed_scenes_first`). It seeds every generator from
+  `env.scene_seeds[env_id]`, which the agent sets for the env it resets.
+- Envs are reset **one per step**: an env whose scene ends waits (holding still) until its turn. With 8 envs
+  this costs at most a few steps per scene.
+- The controller's `random` target order and the labeler restart from the scene seed (the labeler from the
+  scene seed and the pick index), so targets and instructions don't depend on earlier scenes either.
+
+Use `--scene_seed_offset` to give a run its own seed range: the next data collection uses `+ 1_000_000` for
+validation scenes and keeps `+ 2_000_000` for the closed-loop test. `--no_scene_seeds` restores the old
+behaviour (one seed for the run, envs reset together). `--keep_terminations` resets an env whenever the task
+says so, unseeded.
+
+The scene is the same, not the episode: the arm's motions depend on GPU physics, which aren't bit-identical
+across runs or env counts. Checked on 2026-12-13 (`-NoWalls-DR`, the same 4 seeds with 1 env and with 8 envs in
+another order): identical sampled poses, cap and robot colours, sky and camera poses, and settled layouts
+within the tolerance below.
+
+### Choosing the target from outside
+
+`VialPickPlaceController(..., target_fn=f)` lets a dataset generator choose each vial instead of
+`--target_order`. Before each new vial the controller calls `f(controller, candidates)` with the vials lying
+on the table that can be tried now, and moves the vial `f` returns. `f` can return `(vial, info)`: `info` is
+attached to the vial's `("start", vial, info)` event and saved as the episode's `request`; a `ref_type` (and
+`side`) in it is the reference the labeler uses (`InstructionLabeler.all_references(snapshot)` lists the valid
+ones per vial). Returning None ends the scene, with the arm at home.
+
+The controller moves exactly that vial. If it can't (out of reach, no free regrasp spot, still not placed
+after `max_attempts`), the vial's episode is discarded and `f` is asked again; a vial postponed for want of a
+regrasp spot is left out of the candidates until another vial has been placed.
 
 Verified on 2026-12-07 (NoWalls-DR):
 - **Two scenes:** 5 episodes saved. Loading them back gave 2,883 frames at 30 fps, both cameras decoding, and

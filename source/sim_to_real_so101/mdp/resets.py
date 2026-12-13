@@ -69,6 +69,46 @@ def _resolve_env_ids(env, env_ids) -> torch.Tensor:
 
 
 
+def reseed_scene(env, env_ids: torch.Tensor | None):
+    """Reset event that seeds every RNG from the scene seed of the env being reset, so a scene is reproducible.
+
+    Must be the first reset term (see :func:`seed_scenes_first`) and reset one env at a time: the reset terms draw
+    from the global Python, NumPy and torch (CPU and CUDA) generators, batched over the envs being reset, so a
+    scene can only be reproduced from its seed when its env is reset alone. The seed is read from
+    ``env.scene_seeds[env_id]`` (set by the caller before the step that resets the env); envs without one, or a
+    reset of several envs at once, are left unseeded.
+    """
+    seeds = getattr(env, "scene_seeds", None)
+    env_ids = _resolve_env_ids(env, env_ids)
+    if not seeds or len(env_ids) != 1:
+        if seeds and any(seeds.get(int(i)) is not None for i in env_ids.tolist()):
+            print(f"[WARNING] reseed_scene: {len(env_ids)} envs reset together, scene seeds not applied", flush=True)
+        return
+    seed = seeds.get(int(env_ids[0]))
+    if seed is None:
+        return
+    import random
+
+    import numpy as np
+
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+    torch.manual_seed(seed)  # CPU and every CUDA device
+
+
+def seed_scenes_first(events_cfg) -> None:
+    """Add :func:`reseed_scene` as the first reset term of a task's events config (applied in definition order)."""
+    from isaaclab.managers import EventTermCfg
+
+    terms = dict(vars(events_cfg))
+    terms.pop("reseed_scene", None)
+    for k in list(vars(events_cfg)):
+        delattr(events_cfg, k)
+    setattr(events_cfg, "reseed_scene", EventTermCfg(func=reseed_scene, mode="reset"))
+    for k, v in terms.items():
+        setattr(events_cfg, k, v)
+
+
 # Robot color palette based on WowRobo and Seeed Studio offerings
 ROBOT_COLORS = {
     "orange": (0.876, 0.317, 0.132),
@@ -96,11 +136,12 @@ def randomize_robot_color(env,
 
 
 # Vial cap colors matching the printed caps. "blue" is the cap color authored in Vial_opaque.usda;
-# "pink" keeps the blue's saturation and brightness (HSV s=0.851, v=0.814) with the hue moved to 330 deg.
-# Replace a value with the measured filament color to match the real caps more closely.
+# "pink" and "red" keep the blue's saturation and brightness (HSV s=0.851, v=0.814) with the hue moved to 330 and
+# 0 deg. Replace a value with the measured filament color to match the real caps more closely.
 VIAL_CAP_COLORS = {
     "blue": (0.122, 0.322, 0.814),
     "pink": (0.814, 0.122, 0.468),
+    "red": (0.814, 0.122, 0.122),
 }
 
 
@@ -305,7 +346,7 @@ def randomize_sky_light(
     """
     env_ids = _resolve_env_ids(env, env_ids)
     asset = env.scene[asset_cfg.name]
-    textures = glob.glob(os.path.join(textures_root, "*.exr"))
+    textures = sorted(glob.glob(os.path.join(textures_root, "*.exr")))  # sorted: the same seed picks the same sky
     if not textures:
         print("[WARNING] No textures found in the textures_root")
         return

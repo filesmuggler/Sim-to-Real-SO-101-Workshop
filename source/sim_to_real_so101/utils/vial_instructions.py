@@ -25,6 +25,11 @@ position on the table, bearing and distance from the arm's yaw axis, whether a s
         - ``generic``: "a vial" (with probability ``generic_prob``, or when no reference is unambiguous).
       An episode keeps its reference type across phases while it stays unambiguous (the vial moves in a regrasp,
       so the reference is re-evaluated on the scene of each phase); otherwise another valid one is drawn.
+
+A dataset generator can request the reference of an episode instead of drawing it:
+``labeler.episode(request={"ref_type": "ordinal", "side": "right"})``. :meth:`InstructionLabeler.all_references`
+lists what each vial of a scene can be called, to choose a request that is valid. A vial alone off the rack is
+always "the vial" (``only``), whatever is requested.
 """
 
 from __future__ import annotations
@@ -51,13 +56,23 @@ def robot_bearing(v) -> float | None:
 
 
 class EpisodeLabels:
-    """The instruction of one episode as it goes; ``task`` is the current one (None before the first phase)."""
+    """The instruction of one episode as it goes; ``task`` is the current one (None before the first phase).
 
-    def __init__(self, labeler: InstructionLabeler):
+    ``request``: the reference type (and ``side`` for an ordinal) to use, instead of drawing one; if it doesn't
+    identify the target in the scene of the first phase, a valid one is drawn and ``request_ok`` is False.
+    ``rng``: the episode's own random generator (default: the labeler's), e.g. seeded per scene and pick.
+    """
+
+    def __init__(self, labeler: InstructionLabeler, request: dict | None = None, rng: random.Random | None = None):
         self.l = labeler
+        self.rng = rng or labeler.rng
+        self.request = dict(request) if request else None
+        self.request_ok: bool | None = None
         self.task: str | None = None
         self.ref_type: str | None = None
-        self.side = labeler.rng.choice(("left", "right"))  # ordinals count from this side, for the whole episode
+        side = (self.request or {}).get("side")
+        # ordinals count from this side, for the whole episode
+        self.side = side if side in ("left", "right") else self.rng.choice(("left", "right"))
         self.segments: list[dict] = []  # {"phase", "task", "ref", "frame", "scene"} each time the task changes
 
     def on_phase(self, phase: str, scene: dict | None, frame: int) -> str:
@@ -79,22 +94,32 @@ class EpisodeLabels:
 
     def _reference(self, scene) -> tuple[str, str]:
         refs = self.l.references(scene, self.side)
+        wanted = (self.request or {}).get("ref_type")
+        if self.ref_type is None and wanted is not None:  # first phase, a requested reference
+            if "only" in refs:
+                self.ref_type = "only"
+            elif wanted in refs or wanted == "generic":
+                self.ref_type = wanted
+            self.request_ok = self.ref_type is not None
         if self.ref_type is None:  # first phase of the episode: draw the reference type
             if "only" in refs:
                 self.ref_type = "only"
-            elif self.l.rng.random() < self.l.generic_prob or not refs:
+            elif self.rng.random() < self.l.generic_prob or not refs:
                 self.ref_type = "generic"
             else:
-                self.ref_type = self.l.rng.choice(sorted(refs))
+                self.ref_type = self.rng.choice(sorted(refs))
         elif self.ref_type not in refs and self.ref_type != "generic":
             # no longer unambiguous (the vial was moved, or the others): draw again among the valid ones
-            self.ref_type = "only" if "only" in refs else (self.l.rng.choice(sorted(refs)) if refs else "generic")
+            self.ref_type = "only" if "only" in refs else (self.rng.choice(sorted(refs)) if refs else "generic")
         if self.ref_type == "generic":
             return "generic", "a vial" if len(scene["vials"]) > 1 else "the vial"
         return self.ref_type, refs[self.ref_type]
 
     def meta(self) -> dict:
-        return {"ref_type": self.ref_type, "side": self.side, "segments": self.segments}
+        m = {"ref_type": self.ref_type, "side": self.side, "segments": self.segments}
+        if self.request is not None:
+            m.update(request=self.request, request_ok=self.request_ok)
+        return m
 
 
 class InstructionLabeler:
@@ -112,8 +137,8 @@ class InstructionLabeler:
         self.min_gap_dist = min_gap_dist  # m, how much closer to the robot the "nearest" vial must be
         self.rng = random.Random(seed)
 
-    def episode(self) -> EpisodeLabels:
-        return EpisodeLabels(self)
+    def episode(self, request: dict | None = None, rng: random.Random | None = None) -> EpisodeLabels:
+        return EpisodeLabels(self, request=request, rng=rng)
 
     def left_to_right(self, vials) -> list[str] | None:
         """Vial names from the robot's left to its right, or None if two neighbours are too close to tell apart."""
@@ -147,3 +172,19 @@ class InstructionLabeler:
         if t.get("regrasp") and sum(bool(v.get("regrasp")) for v in vials) == 1:
             refs["reorient"] = "the vial that needs reorienting"
         return refs
+
+    def all_references(self, scene) -> dict[str, dict[str, str]]:
+        """What each vial of a snapshot can be called, unambiguously: {vial: {key: text}}.
+
+        Keys are the reference types of :meth:`references`, with the ordinal split by side (``ordinal_left``,
+        ``ordinal_right``); the snapshot's own ``target`` is ignored. A vial alone off the rack has only ``only``.
+        """
+        out = {}
+        for v in scene["vials"]:
+            s = dict(scene, target=v["name"])
+            refs = {}
+            for side in ("left", "right"):
+                for k, text in self.references(s, side).items():
+                    refs[f"ordinal_{side}" if k == "ordinal" else k] = text
+            out[v["name"]] = refs
+        return out
