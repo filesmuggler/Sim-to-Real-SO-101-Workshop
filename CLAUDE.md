@@ -46,6 +46,13 @@ Paths in the Code column are relative to `source/sim_to_real_so101/` unless they
   match, or the card says why they differ.
 - **Check successes.** A vial can spawn in the rack and trigger a false success. Before counting a success,
   check the episode's `layout` for `in_rack` and watch the video.
+- **Never mix test with validation or train.** Splits are separated by scene-seed range: train `seed + i`,
+  validation `seed + 1_000_000 + i`, test `seed + 2_000_000 + i`.
+  - Validation is used for `eval/eval_loss` and for choosing the checkpoint.
+  - Test is the closed-loop sim eval only, and it has no recorded demos.
+  - Never train on test scenes, never choose a checkpoint or tune on test results, and never generate data
+    from test seeds.
+  - Report final results only from the test range.
 - **Lessons go in the matching `docs/<area>.md`** as symptom → cause → fix, with the exact error text.
   New areas get a page and a row in `docs/README.md`.
 - **Plans go in Notion, not the repo.** Plans, designs, backlogs and acceptance criteria belong in the
