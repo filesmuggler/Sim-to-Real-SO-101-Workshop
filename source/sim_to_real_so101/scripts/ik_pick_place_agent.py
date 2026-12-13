@@ -107,6 +107,11 @@ parser.add_argument("--target_order", choices=["heuristic", "random"], default="
                          "(uniform, seeded by --seed). Use random with --instructions scene.")
 parser.add_argument("--generic_prob", type=float, default=0.2,
                     help="With --instructions scene: share of episodes that say 'a vial' instead of naming the vial.")
+parser.add_argument("--plan", type=str, default=None,
+                    help="A dataset generation config (configs/datagen/*.yaml): the vials and instructions are chosen to "
+                         "fill its task quotas for --split, which also sets the seeds, the episode count, the labels "
+                         "and the picks per scene. Used by scripts/generate_dataset.py.")
+parser.add_argument("--split", choices=["train", "val"], default="train", help="With --plan: which split to record.")
 parser.add_argument("--record_fps", type=int, default=30, help="Dataset fps; env steps are subsampled to it.")
 parser.add_argument("--record_buffer_s", type=float, default=120.0,
                     help="Longest episode buffered per env, in seconds (CPU RAM: ~1.6 MB per frame for the two cameras). "
@@ -114,6 +119,25 @@ parser.add_argument("--record_buffer_s", type=float, default=120.0,
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.enable_cameras = True
+PLAN = None
+if args_cli.plan:
+    # the run config decides these; the command line can't contradict it
+    import math as _math
+
+    from sim_to_real_so101.utils.datagen import Planner, RunConfig
+
+    _cfg = RunConfig.load(args_cli.plan)
+    PLAN = Planner(_cfg, args_cli.split)
+    args_cli.task = _cfg.task_env
+    args_cli.seed = _cfg.seed
+    args_cli.scene_seed_offset = _cfg.seed_offsets[args_cli.split]
+    args_cli.num_dataset_episodes = PLAN.total
+    args_cli.scenes = _math.ceil(_cfg.max_scenes_factor * PLAN.total)
+    args_cli.max_vials = _cfg.max_picks_per_scene
+    args_cli.instructions, args_cli.label_mode, args_cli.generic_prob = "scene", _cfg.label_mode, _cfg.generic_prob
+    args_cli.task_name = args_cli.task_name or "Put the vial in the rack"
+    args_cli.no_scene_seeds = False
+    args_cli.no_return_home = False
 
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -285,6 +309,7 @@ class VialEpisodeRecorder:
         self.retried = 0  # saved episodes with more than one attempt
         self.saved_frames = 0
         self.target = target  # stop after this many saved episodes (None: no limit)
+        self.on_end = None  # on_end(env id, vial, saved, instruction): an open episode was saved or dropped
         print(f"[RECORD] dataset {repo_root}, cameras {list(cameras)}, {fps} fps (every {self.stride} env steps), "
               f"{n} env(s)", flush=True)
 
@@ -308,8 +333,11 @@ class VialEpisodeRecorder:
         return f" env{i}" if len(self.active) > 1 else ""
 
     def _drop(self, i, why):
-        print(f"[RECORD{self._tag(i)}] discarded {self.active[i]}: {why}", flush=True)
+        vial = self.active[i]
+        print(f"[RECORD{self._tag(i)}] discarded {vial}: {why}", flush=True)
         self.active[i], self.frames[i] = None, None
+        if self.on_end is not None:
+            self.on_end(i, vial, False, None)
 
     def handle(self, i, events, step):
         """Episode boundaries for env i, from the events its controller emitted this step."""
@@ -318,6 +346,9 @@ class VialEpisodeRecorder:
             if kind == "start":
                 if self.active[i] is not None:
                     self._drop(i, "a new episode started before it ended")
+                if ((ev[2] if len(ev) > 2 and isinstance(ev[2], dict) else {}).get("request") or {}).get("record") is False:
+                    print(f"[RECORD{self._tag(i)}] {vial}: transit pick, not recorded", flush=True)
+                    continue
                 self.active[i], self.first[i], self.overflow[i] = vial, step, False
                 self.frames[i] = {"action": [], "state": [], "task": [], **{c: [] for c in self.cameras}}
                 info = ev[2] if len(ev) > 2 and isinstance(ev[2], dict) else {}
@@ -375,6 +406,8 @@ class VialEpisodeRecorder:
                     print(f"[RECORD{self._tag(i)}] episode saved: {vial}, {n} frames ({n / self.fps:.1f} s)"
                           + (f", {labels}" if labels else "") + f" [{progress}]", flush=True)
                     self.active[i], self.frames[i] = None, None
+                    if self.on_end is not None:
+                        self.on_end(i, vial, True, tasks[0])
 
     def capture(self, env, obs, actions, step):
         """Append this step's frame for every env that is recording (one GPU->CPU copy for all)."""
@@ -501,7 +534,14 @@ def main():
         obs, _ = env.reset()
     u._agent_scene_done = torch.zeros(n_envs, dtype=torch.bool, device=u.device)
     u.scene_seeds = {}  # env id -> seed of the scene its reset in this step starts (read by mdp.reseed_scene)
-    ctrls = [VialPickPlaceController(env, max_vials=args_cli.max_vials, cfg=pp_cfg, env_id=i) for i in range(n_envs)]
+    ctrls = [VialPickPlaceController(env, max_vials=args_cli.max_vials, cfg=pp_cfg, env_id=i, target_fn=PLAN)
+             for i in range(n_envs)]
+    if PLAN is not None:
+        if recorder is None:
+            raise SystemExit("[ERROR]: --plan needs recording (--repo_id and --repo_root)")
+        recorder.on_end = PLAN.on_episode_end
+        print(f"[PLAN] {args_cli.plan}, split {args_cli.split}: quotas {PLAN.row_quota}, by vials on the table "
+              f"{PLAN.count_quota}; scene seeds from {args_cli.seed + args_cli.scene_seed_offset}", flush=True)
     robot = u.scene["robot"]
     hold = _t(robot.data.default_joint_pos)[:, :6].clone()  # action of an env that has no scene to run
     # each env is "running" a scene, "waiting" for its reset (one env is reset per step, so that each scene can be
@@ -523,6 +563,8 @@ def main():
         scene_of[i], started = started, started + 1
         scene_step[i], scene_t0[i] = 0, time.time()
         seed = scene_seed(scene_of[i]) if seeded else None
+        if PLAN is not None:
+            PLAN.release_env(i)
         ctrls[i].reset(scene_seed=seed)
         if recorder is not None:
             recorder.set_scene(i, scene_of[i], seed)
@@ -615,8 +657,8 @@ def main():
             placed_now = total_placed + sum(len(c.placed) for i, c in enumerate(ctrls) if state[i] == "running")
             print(f"[INFO]: {time.time() - t_start:.0f} s: {n_done} scene(s) done, {placed_now} vials placed | last "
                   f"{dt:.0f} s: {(step - steps_at_report) / dt:.1f} steps/s, {3600 * (placed_now - placed_at_report) / dt:.0f} "
-                  f"vials/h" + (f", {recorder.queued} episodes saved, writer backlog {recorder.backlog()}" if recorder else ""),
-                  flush=True)
+                  f"vials/h" + (f", {recorder.queued} episodes saved, writer backlog {recorder.backlog()}" if recorder else "")
+                  + (f" | plan: {PLAN.progress()}" if PLAN is not None else ""), flush=True)
             t_report, placed_at_report, steps_at_report = time.time(), placed_now, step
     if stop_reason:
         print(f"[INFO]: {stop_reason}, stopping", flush=True)
@@ -633,6 +675,13 @@ def main():
         print(f"[RECORD] {recorder.retried} of {recorder.queued} saved episode(s) had a retry "
               f"({100 * recorder.retried / max(recorder.queued, 1):.0f}%)", flush=True)
         recorder.wait_until_written()
+        if PLAN is not None:
+            report = {**PLAN.report(), "scenes": n_done, "retried": recorder.retried, "saved": recorder.queued}
+            path = os.path.join(str(recorder.writer.dataset_root), "meta", "datagen_report.json")
+            with open(path, "w") as f:
+                json.dump(report, f, indent=1)
+            print(f"[PLAN] {'all quotas filled' if PLAN.finished else 'NOT all quotas filled'}: {PLAN.progress()}; "
+                  f"report in {path}", flush=True)
         if recorder.labeler.mode == "phase" or recorder.labeler.instructions == "scene":
             # LeRobot lists each episode's tasks (meta/episodes) in set order; put them in the order they appear
             from sim_to_real_so101.scripts.relabel_dataset import fix_episode_task_order

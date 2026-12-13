@@ -127,7 +127,7 @@ class VialPickPlaceController:
     ``target_fn(controller, candidates)`` chooses the vials from outside (a dataset generator): it is called
     before each new vial with the names of the vials lying on the table that can be tried now, and returns the
     one to move, optionally with a dict that is attached to the vial's ``("start", ...)`` event (for example
-    the requested instruction), or None to end the scene. The controller moves exactly that vial. If the vial
+    the requested instruction), None to end the scene, or "wait" to hold still and be asked again 0.5 s later. The controller moves exactly that vial. If the vial
     can't be moved (out of reach, no free spot for its regrasp, or not placed after ``max_attempts``), its
     episode is discarded and ``target_fn`` is asked again.
     """
@@ -834,6 +834,9 @@ class VialPickPlaceController:
             elif self.target_fn is not None:
                 lying = [n for n in pool if self._vial_state(n) == "lying"]
                 choice = self.target_fn(self, lying) if lying else None
+                if choice == "wait":  # nothing to do yet; ask again in a moment
+                    yield from self._hold(30)
+                    continue
                 if choice is None:
                     self._log("no target requested, ending the scene")
                     break

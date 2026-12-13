@@ -231,6 +231,12 @@ within the tolerance below.
 
 ### Choosing the target from outside
 
+`--plan <config> --split train|val` drives the agent from a dataset generation config: the vials and instructions
+fill its task quotas (see [dataset-generation.md](dataset-generation.md)). It is how `generate_dataset.py` runs
+the agent; underneath it is the hook below.
+
+#### The target hook
+
 `VialPickPlaceController(..., target_fn=f)` lets a dataset generator choose each vial instead of
 `--target_order`. Before each new vial the controller calls `f(controller, candidates)` with the vials lying
 on the table that can be tried now, and moves the vial `f` returns. `f` can return `(vial, info)`: `info` is
