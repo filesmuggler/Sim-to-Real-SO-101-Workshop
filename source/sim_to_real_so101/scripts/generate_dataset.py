@@ -60,8 +60,10 @@ def merge(cfg, train_root: Path, val_root: Path, out_root: Path) -> int:
 
     if out_root.exists():
         shutil.rmtree(out_root)
+    # one video file per episode, as recorded: packed into a few long mp4s, the Hub's viewer plays past an
+    # episode's end into the next one (another env's scene), which looks like data leaking between episodes
     aggregate_datasets([f"{cfg.repo_id}_train_only", cfg.val_repo_id], cfg.repo_id, roots=[train_root, val_root],
-                       aggr_root=out_root)
+                       aggr_root=out_root, video_files_size_in_mb=1e-3)
     n_train = len(_jsonl(train_root / "meta" / "scene_labels.jsonl"))
     meta = out_root / "meta"
     with open(meta / "scene_labels.jsonl", "w") as f:

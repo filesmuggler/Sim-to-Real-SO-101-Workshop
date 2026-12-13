@@ -108,6 +108,7 @@ The checks are in `meta/datagen_checks.json` of both datasets ([utils/datagen_ch
 | `quotas` | Every task and every vial count exactly at its quota, in both splits |
 | `seed_ranges` | Every scene seed in its split's range, none in the test range, no seed or start layout shared by training and validation |
 | `eval_split_holds_out_validation` | For every task, the last `ceil(n × eval_split)` episodes are exactly the validation copy |
+| `one_video_file_per_episode` | No mp4 holds more than one episode (otherwise the Hub's viewer plays past an episode's end into the next one) |
 | `metadata` | Every episode has its start and end layout and attempt count; every recording has a code version; the run config is saved |
 
 The generator exits with code 1 if a check fails, and `datagen_push.py` refuses to push.
@@ -160,6 +161,14 @@ uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
   `datagen_push.py`.
 
 ## Lessons learned
+
+**In the Hub's dataset viewer, the last seconds of an episode flicker between two robot colours (white and teal),
+as if another scene leaked into it.** Cause: `aggregate_datasets` packed the merged dataset's episodes into a few
+long mp4 files (its default 200 MB per file). The viewer plays each episode as a time window in that file and runs
+past its end into the next episode, recorded in another env with another robot colour. The frames LeRobot decodes
+for training are right (checked against the mp4: the other colour starts exactly at the episode's end time).
+Fix: merge with `video_files_size_in_mb=1e-3`, so every episode keeps its own file as recorded; the
+`one_video_file_per_episode` check fails otherwise.
 
 **The run ends with `[PLAN] NOT all quotas filled: 26/30 saved; by vials on the table 1: 8/12, 2: 9/9, 3: 9/9`.**
 Cause: a 1-vial episode needs the picks at 3 and 2 vials first. Once those counts were full, the planner ended

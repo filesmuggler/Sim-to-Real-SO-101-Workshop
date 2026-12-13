@@ -167,6 +167,19 @@ def check_eval_split(final_rows: list[dict], n_train: int, eval_split: float) ->
                                      f"validation copy" + (f" except {bad[:5]}" if bad else "")}
 
 
+def check_video_files(root: Path) -> dict:
+    """Every episode in its own video file (per camera): no viewer can then play into a neighbouring episode."""
+    import pandas as pd
+
+    ep = pd.concat([pd.read_parquet(f) for f in sorted(glob.glob(str(root / "meta" / "episodes" / "*" / "*.parquet")))])
+    shared = {}
+    for key in [c[: -len("/file_index")] for c in ep.columns if c.startswith("videos/") and c.endswith("/file_index")]:
+        files = ep.groupby([f"{key}/chunk_index", f"{key}/file_index"]).size()
+        if (files > 1).any():
+            shared[key.removeprefix("videos/")] = int((files > 1).sum())
+    return {"ok": not shared, "detail": f"{len(ep)} episodes; video files holding more than one episode: {shared or 'none'}"}
+
+
 def check_metadata(rows: list[dict], runs: list[dict], root: Path) -> dict:
     missing = [r["episode_index"] for r in rows
                if not r.get("layout_start") or not r.get("layout_end") or "error" in r["layout_start"]
@@ -190,6 +203,7 @@ def run_checks(cfg: RunConfig, final_root: Path, val_root: Path, n_train: int) -
         "quotas": check_quotas(cfg, by_split),
         "seed_ranges": check_seeds(cfg, by_split),
         "eval_split_holds_out_validation": check_eval_split(final_rows, n_train, q["eval_split"]),
+        "one_video_file_per_episode": check_video_files(final_root),
         "metadata": check_metadata(final_rows, _jsonl(final_root / "meta" / "recording_runs.jsonl"), final_root),
     }
     retried = sum((r.get("attempts") or 1) > 1 for r in final_rows)
