@@ -240,6 +240,7 @@ _build
 
 # Teleop Recorded Dataset
 /datasets/
+/datasets
 
 # Tests
 tests/
