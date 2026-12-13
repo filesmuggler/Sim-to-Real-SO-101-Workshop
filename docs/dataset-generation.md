@@ -1,0 +1,183 @@
+# Generating a balanced dataset from a task config
+
+How to generate a training and validation dataset of scripted IK demonstrations in which every task (instruction)
+has an exact number of episodes, and how to publish it. The demonstrations come from the IK agent
+([ik-pick-place.md](ik-pick-place.md)); this page covers the run config, the generator, its checks and the page
+that fills the config.
+
+## What a run produces
+
+- **Episodes home to home.** Every episode starts and ends at the arm's home pose. Several vials can be picked
+  from one scene, one episode each, with the arm home in between.
+- **One instruction per episode, naming its vial.** The instruction names the vial by cap colour, by its
+  position counted from the robot's left or right, or as the one nearest the robot. With one vial on the table,
+  it is "Put the vial in the rack". The regrasp is part of the same episode.
+- **Exact quotas.** Each enabled task row gets an exact number of episodes, and so does each count of vials on
+  the table (3, 2, 1).
+- **Three splits by scene seed.** Training scenes use `seed + i`, validation scenes `seed + 1_000_000 + i`.
+  `seed + 2_000_000 + i` is reserved for the final closed-loop sim eval and is never used for demos.
+- **Two datasets.**
+  - `<run>_val`: the validation episodes alone.
+  - `<run>`: the training episodes followed by a copy of the validation episodes. Training it with
+    `--dataset.eval_split=<printed value>` holds out exactly that copy. LeRobot holds out the last
+    `ceil(n × split)` episodes of each task, and the generator makes every task's validation count exactly
+    `validation_fraction` of its training count.
+
+## The run config
+
+Configs live in [configs/datagen/](../source/sim_to_real_so101/configs/datagen/):
+
+- `so101_vials_lang_v1.yaml`: the 10 "Put" rows plus "Put the vial in the rack", for π0.5 and GR00T.
+- `so101_vials_nearest_v1.yaml`: "nearest" plus "Put the vial in the rack", for ACT, which ignores the
+  instruction.
+
+The `tasks:` list holds every row the generator knows, one line each; a commented-out line is disabled. Rows the
+generator can't produce yet (needs-reorienting, generic, the "Reorient …" rows) are listed commented out, with
+the reason.
+
+Quotas are computed as follows (`utils/datagen.py`, `quotas()`):
+
+1. `vials_on_table` splits the episodes by the number of vials off the rack at the start of an episode.
+2. Each row serves only some vial counts. "Put the vial in the rack" serves 1 vial. The third-from rows serve 3
+   vials. The other rows serve 2 and 3.
+3. Rows that serve the same counts share their episodes equally; `weight:` on a row changes its share.
+4. Validation quotas are drawn first. Training is `episodes / validation episodes` times each validation quota,
+   so the per-task split is exact when that ratio is an integer.
+
+For `so101_vials_lang_v1`: 40 training and 4 validation episodes for each of the 10 rows, 200 and 20 for "Put
+the vial in the rack", and 200 training episodes for each vial count. `eval_split` = 1/11.
+
+## Run it
+
+In the sim container (see [docker/README.md](../docker/README.md)), with the code version from the host:
+
+```bash
+docker exec -d -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12) \
+  -e PYTHONPATH=/workspace/Sim-to-Real-SO-101-Workshop/source \
+  -w /workspace/Sim-to-Real-SO-101-Workshop/source teleop \
+  bash -c "/usr/local/bin/python -m sim_to_real_so101.scripts.generate_dataset \
+    --config sim_to_real_so101/configs/datagen/so101_vials_lang_v1.yaml > ../outputs/datagen_lang_v1.log 2>&1"
+```
+
+[generate_dataset.py](../source/sim_to_real_so101/scripts/generate_dataset.py) does the following:
+
+1. Records `<run>_train_only`, then `<run>_val`, each with `ik_pick_place_agent.py --plan <config> --split
+   train|val`.
+2. Merges them into `<run>` with LeRobot's `aggregate_datasets`.
+3. Runs the checks.
+
+The logs are `<output_root>/<run>_train.log` and `_val.log`. Their throughput lines end with the plan's
+progress (`plan: 120/600 saved; by vials on the table 1: …`).
+
+For a quick test, override the size: `--episodes 30 --validation_fraction 0.3333333333 --run_name test
+--output_root outputs`. With `--skip_recording`, it merges and checks existing split folders again.
+
+**The planner.** [utils/datagen.py](../source/sim_to_real_so101/utils/datagen.py), `Planner`, is the
+controller's `target_fn`. Before each pick it does this:
+
+1. It takes the scene snapshot and lists what each vial can be called (`InstructionLabeler.all_references`).
+2. It chooses the open row the quotas need most, with rows that can serve only the current vial count first.
+3. Within that row, it prefers the cap colour and side seen least so far.
+
+If the current vial count is already full but a smaller count still needs episodes, the planner asks for a
+**transit pick**. The arm moves a vial into the rack and returns home, as in any other pick, but nothing is
+recorded; the next episode starts from the smaller table. A 1-vial episode can only come after the picks at 3
+and 2 vials, so without transits the last 1-vial quota could never be filled. The next episode's `pick_index`
+counts the transit picks too. If everything still open at this vial count is in flight in other envs, the
+env waits at home and asks again (an episode in flight may still fail). Otherwise, if the scene can't serve any
+open quota, the planner ends the scene.
+
+An episode counts once it is saved. A discarded one (rack moved, out of attempts) frees its quota for another
+try. The report (`meta/datagen_report.json`) lists, per split:
+
+- the quotas and saved episodes;
+- the balance of target cap and side within each row;
+- the scenes ended without a fitting task;
+- the transit picks;
+- the instruction mismatches, which must be 0.
+
+## Checks
+
+The checks are in `meta/datagen_checks.json` of both datasets ([utils/datagen_checks.py](../source/sim_to_real_so101/utils/datagen_checks.py)):
+
+| Check | Passes when |
+|---|---|
+| `home_to_home` | Every episode's first and last frame are within 2 units of home on every arm joint |
+| `no_first_frame_leakage` | No episode's frame 0 differs from frame 2 by much more than frame 2 from frame 4 (a stale render) |
+| `instruction_names_one_vial` | The instruction is its row's, the requested reference was valid, and the words fit the target and no other vial in the episode's scene snapshot |
+| `quotas` | Every task and every vial count exactly at its quota, in both splits |
+| `seed_ranges` | Every scene seed in its split's range, none in the test range, no seed or start layout shared by training and validation |
+| `eval_split_holds_out_validation` | For every task, the last `ceil(n × eval_split)` episodes are exactly the validation copy |
+| `metadata` | Every episode has its start and end layout and attempt count; every recording has a code version; the run config is saved |
+
+The generator exits with code 1 if a check fails, and `datagen_push.py` refuses to push.
+
+## Publish it
+
+On the host, with LeRobot, `huggingface_hub` and matplotlib. First hand the folders to your user, because the
+container writes them as root:
+
+```bash
+docker exec teleop chown -R $(id -u):$(id -g) /workspace/Sim-to-Real-SO-101-Workshop/datasets/<run> \
+  /workspace/Sim-to-Real-SO-101-Workshop/datasets/<run>_val
+python source/sim_to_real_so101/scripts/datagen_push.py --root datasets/<run>          # card and plots only
+python source/sim_to_real_so101/scripts/datagen_push.py --root datasets/<run> --push   # and push both
+```
+
+Both cards get an "How this dataset was generated" section and link to each other. The section contains:
+
+- the splits and seed ranges;
+- the episodes per instruction and per vial count;
+- the share of episodes with a retry;
+- the checks;
+- the full run config;
+- the recording commands and code version;
+- a chart of the start layouts in the robot frame (`plots/layouts.png`);
+- a chart of episodes per task (`plots/tasks.png`).
+
+## The page
+
+[datagen_page.py](../source/sim_to_real_so101/scripts/datagen_page.py) is a small page to fill a config and
+start a run. Start it on the host only when you need it; it listens on 127.0.0.1:
+
+```bash
+uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
+  python source/sim_to_real_so101/scripts/datagen_page.py --push-python <python with LeRobot>
+```
+
+- **Settings.** Choose a config and edit the run name, repo ids, episode count, validation fraction, seed and
+  envs. "Save as" writes a new config file.
+- **Task matrix.** The matrix is a list of checkboxes, with the train + validation quota next to each row.
+  Ticking a row uncomments its line in the config; unticking comments it out. Settings are rewritten in place,
+  so hand edits and comments survive.
+- **Recovery demos.** The field is disabled until the controller supports deliberate misses (#30).
+- **Save and start.** It saves the config and starts `generate_dataset.py` in the container, one run at a time.
+  The page then shows the progress lines and the checks.
+- **Upload.** If "Upload" is ticked and every check passes, the page pushes both datasets with
+  `datagen_push.py`.
+
+## Lessons learned
+
+**The run ends with `[PLAN] NOT all quotas filled: 26/30 saved; by vials on the table 1: 8/12, 2: 9/9, 3: 9/9`.**
+Cause: a 1-vial episode needs the picks at 3 and 2 vials first. Once those counts were full, the planner ended
+every new scene at its first pick, so no scene reached 1 vial again, and the run stopped at its scene limit.
+Fix: transit picks (above).
+
+**`AttributeError: module 'torchvision.io' has no attribute 'VideoReader'` in the leakage check.** Cause: in
+LeRobot 0.4.3 the `pyav` video backend goes through torchvision's `VideoReader`, which the container's
+torchvision doesn't have. Fix: the check decodes with `torchcodec` (installed in the container).
+
+**Near the end of a split, most envs reset scene after scene (`placed [], 31 steps, 5 s wall`), and the run
+nearly hits its scene limit.** Cause: the last open quotas were in flight in other envs, so every new scene had
+nothing to record and ended at once. Fix: the planner answers "wait", and the env holds at home and asks again.
+
+**The throughput line says `23 episodes saved` but `plan: 16/30 saved`, with no 3-vial episode counted.**
+Cause: after placing a vial, the controller asks `target_fn` for the next one in the same step as it reports the
+success; the recorder sees the success only after `env.step`. The planner kept one open choice per env, so the
+new choice released the old one as unsaved and the save was then counted against the new one. Fix: the planner
+keeps its open choices per env and vial, and releases one only when the vial was skipped before its first
+attempt, or when the env starts a new scene.
+
+**`{"detail":[{"type":"missing","loc":["query","request"],...}]}` (HTTP 422) when saving from the page.**
+Cause: `from __future__ import annotations` turns the `Request` annotation into a string, and FastAPI can't
+resolve it because it is imported inside the function. Fix: the page doesn't use the future import.

@@ -13,6 +13,7 @@ MLOps (MLflow, S3, the GPU instance) live in the sibling repo `merry-n-pippin-tr
 | Isaac Lab 3.0 API changes (xyzw quaternions, `ProxyArray`, launcher) | anywhere in `source/` | `docs/isaac-lab-3-port.md` |
 | Task and env configs, resets, randomization | `tasks/*_env_cfg.py`, `mdp/` | `docs/domain-randomization.md` |
 | Scripted demos, multi-env, IK | `scripts/ik_pick_place_agent.py`, `utils/vial_pick_place.py`, `utils/so101_kinematics.py`, `utils/multi_env_render.py` | `docs/ik-pick-place.md` |
+| Balanced dataset generation from a task config, its checks, page and push | `scripts/generate_dataset.py`, `utils/datagen.py`, `utils/datagen_checks.py`, `scripts/datagen_push.py`, `scripts/datagen_page.py`, `configs/datagen/` | `docs/dataset-generation.md` |
 | Recording datasets, relabeling, pushing to the Hub | `utils/lerobot_recorder.py`, `scripts/lerobot_agent.py`, `scripts/lerobot_push_dataset.py`, `scripts/relabel_dataset.py`, `utils/vial_instructions.py` | `docs/recording-and-upload.md` |
 | Policy eval in sim, eval datasets and cards | `scripts/lerobot_eval.py`, `utils/eval_scene.py`, `scripts/eval_push.py`, `scripts/eval_predictions_offline.py`, `gr00t_client/` | `docs/policy-evaluation.md` |
 | Real robot: calibration, control, eval rollout | `docker/real/scripts/` | `docker/README.md` |
