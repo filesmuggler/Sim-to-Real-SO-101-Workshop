@@ -47,9 +47,13 @@ class LeRobotRecorder:
         instance_id_seg: bool = False, # not saved in lerobot dataset
         show_progress: bool = True,  # per-frame progress bar while an episode is written
         meta_file: str = "scene_labels.jsonl",  # meta/<file> that episode["meta"] is appended to
+        # False encodes camera videos one after another in this process. LeRobot's default (True) forks a
+        # ProcessPoolExecutor, which can deadlock when forked from a multi-threaded Isaac Sim process.
+        parallel_encoding: bool = True,
     ):
         self.show_progress = show_progress
         self.meta_file = meta_file
+        self.parallel_encoding = parallel_encoding
 
         self.fps = fps
         self.dt = 1 / self.fps
@@ -378,7 +382,7 @@ class LeRobotRecorder:
                         self.save_rgb_video(rgb_frames, camera_name, this_episode_index)
                         self.save_instance_id_segmentation_video(instance_id_seg_frames, camera_name, this_episode_index)
 
-                self.dataset.save_episode()
+                self.dataset.save_episode(parallel_encoding=self.parallel_encoding)
                 self.dataset.finalize()
                 self._init_existing_dataset()
                 if episode.get("meta") is not None:  # optional per-episode labels, one JSON line per episode

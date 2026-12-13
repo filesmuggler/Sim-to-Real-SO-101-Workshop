@@ -83,6 +83,23 @@ def recursive_add_extra_dim(obs: Dict) -> Dict:
     return obs
 
 
+# Steps executed per query when --action_horizon is not given. ACT is trained to play its whole chunk
+# (n_action_steps); re-planning after a few steps keeps restarting the slow first part of each chunk and the arm
+# hovers next to the object without grasping. Other servers (GR00T) keep the previous default of 16.
+FALLBACK_ACTION_HORIZON = 16
+
+
+def resolve_action_horizon(configured: int | None, info: Any, chunk_len: int) -> int:
+    """Return the configured horizon, else the whole chunk for an ACT server, else FALLBACK_ACTION_HORIZON."""
+    if configured is not None:
+        return configured
+    policy_type = info.get("policy") if isinstance(info, dict) else None
+    horizon = chunk_len if policy_type == "act" else FALLBACK_ACTION_HORIZON
+    logging.info("Server policy '%s': executing %d of %d steps per query (set --action_horizon to override)",
+                 policy_type or "unknown", min(horizon, chunk_len), chunk_len)
+    return horizon
+
+
 class So100Adapter:
     """
     Adapter between:
@@ -100,6 +117,7 @@ class So100Adapter:
 
     def __init__(self, policy_client: PolicyClient):
         self.policy = policy_client
+        self.last_info: Dict[str, Any] = {}  # info dict of the last server reply (e.g. {"policy": "act"})
 
         # SO100 joint ordering used for BOTH training + robot execution
         self.robot_state_keys = [
@@ -168,6 +186,7 @@ class So100Adapter:
         """
         model_input = self.obs_to_policy_inputs(obs)
         action_chunk, info = self.policy.get_action(model_input)
+        self.last_info = info if isinstance(info, dict) else {}
 
         # Determine horizon
         any_key = next(iter(action_chunk.keys()))
@@ -218,7 +237,9 @@ class EvalConfig:
     robot: RobotConfig | None = None
     policy_host: str = "0.0.0.0"
     policy_port: int = 5555
-    action_horizon: int = 16
+    # Steps to execute per server query. None: the whole chunk for an ACT server, 16 for any other server.
+    # The loop runs at 30 Hz, so start serve_policy.py for the real arm without --action-repeat.
+    action_horizon: int | None = None
     lang_instruction: str = "Grab markers and place into pen holder."
     play_sounds: bool = False
     timeout: int = 60
@@ -245,6 +266,7 @@ def eval(cfg: EvalConfig):
     joint_keys = policy.robot_state_keys
     obs_buffer: List[Dict[str, float]] = []
     action_buffer: List[Dict[str, float]] = []
+    action_horizon = cfg.action_horizon
 
     try:
         if cfg.rerun:
@@ -255,8 +277,10 @@ def eval(cfg: EvalConfig):
             obs["lang"] = cfg.lang_instruction
 
             actions = policy.get_action(obs)
+            if action_horizon is None:
+                action_horizon = resolve_action_horizon(None, policy.last_info, len(actions))
 
-            for i, action_dict in enumerate(actions[: cfg.action_horizon]):
+            for i, action_dict in enumerate(actions[:action_horizon]):
                 tic = time.time()
                 so101_control.send_action(action_dict)
                 so101_control.update_log_action(action_dict)

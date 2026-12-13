@@ -10,6 +10,7 @@ Each page covers one area: what broke, why, and what fixed it.
 | [recording-and-upload.md](recording-and-upload.md) | Recording LeRobot datasets in sim (keys, empty-dataset traps) and uploading them to the Hugging Face Hub |
 | [domain-randomization.md](domain-randomization.md) | What each task randomizes on reset (poses, lights, cameras, robot and vial cap colors) and how to change it |
 | [ik-pick-place.md](ik-pick-place.md) | The scripted IK pick-and-place agent: how it moves a vial, recording demonstrations with it, and running many envs in parallel |
+| [policy-evaluation.md](policy-evaluation.md) | Running a policy eval in sim, what it records (results, run parameters, predictions, scene layouts), and pushing it with a documented dataset card |
 
 ## Quick check after any change
 
