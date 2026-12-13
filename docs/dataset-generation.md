@@ -124,6 +124,9 @@ python source/sim_to_real_so101/scripts/datagen_push.py --root datasets/<run>   
 python source/sim_to_real_so101/scripts/datagen_push.py --root datasets/<run> --push   # and push both
 ```
 
+`--repo_id <user>/<name>` pushes to other repos than the config's (the validation one becomes `<name>_val`), for
+example a scaled-down test run that must not land in the real dataset's repo.
+
 Both cards get an "How this dataset was generated" section and link to each other. The section contains:
 
 - the splits and seed ranges;

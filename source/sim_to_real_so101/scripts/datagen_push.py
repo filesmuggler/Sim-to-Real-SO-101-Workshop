@@ -167,8 +167,16 @@ def main():
     ap.add_argument("--val_root", type=Path, default=None, help="Default: <root>_val")
     ap.add_argument("--push", action="store_true")
     ap.add_argument("--private", action="store_true")
+    ap.add_argument("--repo_id", default=None, help="Push the training dataset here instead (e.g. a test run)")
+    ap.add_argument("--val_repo_id", default=None, help="Default with --repo_id: <repo_id>_val")
     args = ap.parse_args()
     val_root = args.val_root or args.root.with_name(args.root.name + "_val")
+    if args.repo_id:  # record the new names in both datasets, so the cards link to each other
+        for root in (args.root, val_root):
+            path = root / "meta" / "datagen_split.json"
+            split = json.load(open(path))
+            split.update(training_repo_id=args.repo_id, val_repo_id=args.val_repo_id or f"{args.repo_id}_val")
+            json.dump(split, open(path, "w"), indent=1)
     checks = json.load(open(args.root / "meta" / "datagen_checks.json"))
     all_rows = read_jsonl(args.root / "meta" / "scene_labels.jsonl")
     title = args.root.name
