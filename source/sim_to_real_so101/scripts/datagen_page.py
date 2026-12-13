@@ -38,6 +38,21 @@ SETTINGS = [  # (key, label, type)
 ]
 
 
+def to_container_path(output_root: str) -> str:
+    """An output folder given as a host path inside one of the container's mounted folders (e.g. the external
+    disk that the repo's datasets/ links to) as the path the container uses (datasets/...); else unchanged."""
+    p = Path(output_root).expanduser()
+    if not p.is_absolute():
+        return output_root
+    for mount in dg.CONTAINER_MOUNTS:
+        try:
+            rel = p.resolve().relative_to((REPO / mount).resolve())
+        except ValueError:
+            continue
+        return str(Path(mount) / rel) if str(rel) != "." else mount
+    return output_root
+
+
 def _configs() -> list[Path]:
     return sorted(CONFIG_DIR.glob("*.yaml"))
 
@@ -138,6 +153,8 @@ def build_app(push_python: str):
             v = form.get(k)
             if v is not None and v != "":
                 values[k] = int(v) if kind == "int" else float(v) if kind == "float" else str(v)
+        if "output_root" in values:
+            values["output_root"] = to_container_path(values["output_root"])
         values["upload_to_hf"] = "upload_to_hf" in form
         values["private"] = "private" in form
         text = dg.toggle_rows(dg.set_settings(src.read_text(), values), set(form.getlist("task")))

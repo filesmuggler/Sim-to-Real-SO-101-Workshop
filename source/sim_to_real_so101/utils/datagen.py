@@ -39,7 +39,8 @@ def output_root_problem(output_root: str) -> str | None:
     if p.is_absolute() or ".." in p.parts or not p.parts or p.parts[0] not in CONTAINER_MOUNTS:
         return (f"output_root {output_root!r} is not reachable from the sim container: it can only write to the "
                 f"repo's {' or '.join(CONTAINER_MOUNTS)} folders or a subfolder (e.g. datasets/act_v1); anything "
-                f"else would stay inside the container. Copy the dataset elsewhere after the run, or add a mount.")
+                f"else would stay inside the container. To write to another disk, make datasets/ a link to it (the "
+                f"web page then accepts that disk's path), or copy the dataset after the run.")
     return None
 
 
