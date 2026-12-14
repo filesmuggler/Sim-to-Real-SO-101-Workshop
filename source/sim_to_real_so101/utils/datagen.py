@@ -464,6 +464,20 @@ class Planner:
             if instruction is not None and instruction != MATRIX[rid]["instruction"]:
                 self.mismatch += 1
 
+    def resume(self, rows: list[dict]) -> int:
+        """Count the episodes an earlier, interrupted recording of this split already saved. Returns how many."""
+        for r in rows:
+            req = r.get("request") or {}
+            rid, c = req.get("task_id"), req.get("vials_on_table")
+            if req.get("split") != self.split or rid not in self.row_quota:
+                raise ValueError(f"episode {r.get('episode_index')} of the dataset doesn't belong to this plan "
+                                 f"(split {req.get('split')!r}, task {rid!r}); is it the right folder?")
+            self.done[rid] += 1
+            self.count_done[c] = self.count_done.get(c, 0) + 1
+            for k, v in (("cap", req.get("target_cap")), ("side", req.get("target_side"))):
+                self.balance[(rid, k, v)] = self.balance.get((rid, k, v), 0) + 1
+        return len(rows)
+
     def report(self) -> dict:
         return {
             "split": self.split,
@@ -481,3 +495,40 @@ class Planner:
     def progress(self) -> str:
         return (f"{sum(self.done.values())}/{self.total} saved; by vials on the table "
                 + ", ".join(f"{c}: {self.count_done.get(c, 0)}/{n}" for c, n in sorted(self.count_quota.items())))
+
+
+def recorded_so_far(root) -> tuple[list[dict], list]:
+    """What an interrupted recording left in ``root``: its episodes' label rows, and files no episode uses.
+
+    The recorder finalizes the dataset after every episode and then appends the episode's line to
+    ``meta/scene_labels.jsonl``, so after a crash the episodes in ``meta/episodes`` and the label lines must agree.
+    A crash while an episode was being saved can leave its data or video file without an episode: those are
+    returned as unused (the next episode would otherwise be written into them).
+    """
+    import glob
+    import json
+    from pathlib import Path
+
+    import pyarrow.parquet as pq
+
+    root = Path(root)
+    labels = root / "meta" / "scene_labels.jsonl"
+    rows = [json.loads(line) for line in open(labels) if line.strip()] if labels.exists() else []
+    tables = [pq.read_table(f) for f in sorted(glob.glob(str(root / "meta" / "episodes" / "*" / "*.parquet")))]
+    episodes = [r for t in tables for r in t.to_pylist()]
+    n = json.load(open(root / "meta" / "info.json"))["total_episodes"] if (root / "meta" / "info.json").exists() else 0
+    if not (len(episodes) == n == len(rows)) or sorted(r["episode_index"] for r in rows) != list(range(n)):
+        raise ValueError(f"{root}: {n} episodes in meta/info.json, {len(episodes)} in meta/episodes, {len(rows)} "
+                         f"label lines in meta/scene_labels.jsonl; they must agree to resume. Move the folder away "
+                         f"and record the split again.")
+    used = set()
+    for e in episodes:
+        used.add(root / "data" / f"chunk-{e['data/chunk_index']:03d}" / f"file-{e['data/file_index']:03d}.parquet")
+        for k in e:
+            if k.startswith("videos/") and k.endswith("/file_index"):
+                key = k[len("videos/"):-len("/file_index")]
+                used.add(root / "videos" / key / f"chunk-{e[f'videos/{key}/chunk_index']:03d}"
+                         / f"file-{e[k]:03d}.mp4")
+    files = [Path(f) for f in glob.glob(str(root / "data" / "*" / "*.parquet"))
+             + glob.glob(str(root / "videos" / "*" / "*" / "*.mp4"))]
+    return rows, sorted(f for f in files if f not in used)

@@ -173,6 +173,8 @@ def build_app(push_python: str):
         log = f"{CONTAINER_REPO}/{cfg.output_root}/datagen_{cfg.run_name}.log"
         cmd = ["docker", "exec", "-d", "-e", f"SIM2REAL_CODE_VERSION={_code_version()}",
                "-e", f"PYTHONPATH={CONTAINER_REPO}/source", "-w", f"{CONTAINER_REPO}/source", CONTAINER, "bash", "-c",
+               # a restart resumes the run: keep the earlier main log next to the new one
+               f"[ -f {log} ] && mv {log} {log[:-4]}.$(date -r {log} +%Y%m%d_%H%M%S).log; "
                f"/usr/local/bin/python -m sim_to_real_so101.scripts.generate_dataset --config {rel} > {log} 2>&1"]
         subprocess.run(["docker", "exec", CONTAINER, "mkdir", "-p", f"{CONTAINER_REPO}/{cfg.output_root}"], check=False)
         started = subprocess.run(cmd, capture_output=True, text=True)
@@ -193,8 +195,11 @@ def build_app(push_python: str):
         if main_log.exists():
             lines += [ln for ln in main_log.read_text(errors="replace").splitlines() if "[DATAGEN]" in ln]
         for split in ("train", "val"):
-            log = out_dir / f"{cfg.run_name}_{split}.log"
-            if log.exists():
+            # the newest of <run>_<split>.log and its .retryN.log (a split resumed after a sim crash)
+            logs = sorted(out_dir.glob(f"{cfg.run_name}_{split}.*log"), key=lambda f: f.stat().st_mtime)
+            logs = [f for f in logs if f.name == f"{cfg.run_name}_{split}.log" or ".retry" in f.name]
+            if logs:
+                log = logs[-1]
                 tail = [ln for ln in log.read_text(errors="replace").splitlines() if "plan:" in ln or "[PLAN]" in ln]
                 if tail:
                     lines.append(f"{split}: {tail[-1][-300:]}")
