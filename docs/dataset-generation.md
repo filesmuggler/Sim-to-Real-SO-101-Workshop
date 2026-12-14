@@ -174,6 +174,13 @@ uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
 
 ## Lessons learned
 
+**Recording and merge finish, then the checks fail with `OSError: [Errno 24] Too many open files:
+'.../videos/observation.images.ego/chunk-000/file-510.mp4'`, and nothing is uploaded.** Cause: LeRobot keeps an
+open decoder and file handle for every mp4 it has read (`_default_decoder_cache`). With one file per episode and
+camera, the 660-episode dataset has 1,320 files, more than the container's limit of 1,024 open files. The upload
+runs only after the checks pass, so it never started. Fix: the leakage check clears that cache after each
+episode. To finish a run that stopped there, rerun with `--skip_recording` (it merges and checks again) and push.
+
 **`[DATAGEN] train recording failed (exit code -11)` after hours, and the split log ends in a crash report with
 `libomni.syntheticdata.plugin.so` at the top of the backtrace.** Cause: Isaac Sim segfaulted in its camera
 (synthetic data) graph, 4.3 hours into the 600-episode training split, at 414 saved episodes. The kit log had

@@ -44,6 +44,16 @@ def check_home(root: Path) -> dict:
                                      f"{HOME_TOL}); outside: {bad[:10]}", "home": home.round(2).tolist()}
 
 
+def _close_video_decoders():
+    """LeRobot keeps one open decoder (and file) per mp4 it has read. With one file per episode and camera, a
+    dataset of 660 episodes needs 1,320, more than the container's 1,024 open files ("Too many open files")."""
+    try:
+        from lerobot.datasets.video_utils import _default_decoder_cache
+    except ImportError:  # other LeRobot versions: nothing cached here
+        return
+    _default_decoder_cache.clear()
+
+
 def check_leakage(root: Path, camera: str = "observation.images.external_D455") -> dict:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -61,6 +71,7 @@ def check_leakage(root: Path, camera: str = "observation.images.external_D455") 
         f = [ds[lo + k][camera].float() * 255 for k in (0, 2, 4)]
         d02, d24 = float((f[0] - f[1]).abs().mean()), float((f[1] - f[2]).abs().mean())
         worst = max(worst, d02)
+        _close_video_decoders()
         if d02 > LEAK_MIN and d02 > LEAK_RATIO * max(d24, 1.0):
             bad.append((e, round(d02, 1), round(d24, 1)))
     return {"ok": not bad, "detail": f"{ds.meta.total_episodes} episodes, largest frame 0 -> 2 change {worst:.1f}/255; "
