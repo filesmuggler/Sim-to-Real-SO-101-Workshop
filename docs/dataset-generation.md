@@ -69,6 +69,10 @@ docker exec -d -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev
 The logs are `<output_root>/<run>_train.log` and `_val.log`. Their throughput lines end with the plan's
 progress (`plan: 120/600 saved; by vials on the table 1: …`).
 
+To keep datasets on another disk, make the repo's `datasets` a link to a folder there and restart the
+`teleop` container (Docker resolves the link when it mounts the folder; the disk must be mounted before the
+container starts). Then `output_root: datasets` writes there.
+
 For a quick test, override the size: `--episodes 30 --validation_fraction 0.3333333333 --run_name test
 --output_root outputs`. With `--skip_recording`, it merges and checks existing split folders again.
 
@@ -149,8 +153,8 @@ uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
   python source/sim_to_real_so101/scripts/datagen_page.py --push-python <python with LeRobot>
 ```
 
-- **Settings.** Choose a config and edit the run name, repo ids, episode count, validation fraction, seed and
-  envs. "Save as" writes a new config file.
+- **Settings.** Choose a config and edit the run name, repo ids, episode count, validation fraction, seed,
+  envs and output folder (`datasets/…` or `outputs/…`: the only folders the container can write to). "Save as" writes a new config file.
 - **Task matrix.** The matrix is a list of checkboxes, with the train + validation quota next to each row.
   Ticking a row uncomments its line in the config; unticking comments it out. Settings are rewritten in place,
   so hand edits and comments survive.
@@ -161,6 +165,11 @@ uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
   `datagen_push.py`.
 
 ## Lessons learned
+
+**The page says "not running" right after "Save and start", and there is no log.** Cause: `output_root` was an
+absolute host path (`/media/...`). The sim container only mounts the repo's `datasets/` and `outputs/`, so the
+command to start the run failed inside it. Fix: the config is now rejected unless `output_root` is `datasets`,
+`outputs` or a subfolder; copy the finished dataset elsewhere, or add a mount to the container.
 
 **In the Hub's dataset viewer, the last seconds of an episode flicker between two robot colours (white and teal),
 as if another scene leaked into it.** Cause: `aggregate_datasets` packed the merged dataset's episodes into a few

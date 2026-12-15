@@ -34,8 +34,23 @@ SETTINGS = [  # (key, label, type)
     ("run_name", "Run name", "text"), ("repo_id", "HF repo id (training)", "text"),
     ("val_repo_id", "HF repo id (validation)", "text"), ("episodes", "Training episodes", "int"),
     ("validation_fraction", "Validation fraction", "float"), ("seed", "Seed", "int"),
-    ("num_envs", "Parallel envs", "int"), ("task_env", "Task", "text"), ("output_root", "Output folder", "text"),
+    ("num_envs", "Parallel envs", "int"), ("task_env", "Task", "text"), ("output_root", "Output folder (datasets/... or outputs/...)", "text"),
 ]
+
+
+def to_container_path(output_root: str) -> str:
+    """An output folder given as a host path inside one of the container's mounted folders (e.g. the external
+    disk that the repo's datasets/ links to) as the path the container uses (datasets/...); else unchanged."""
+    p = Path(output_root).expanduser()
+    if not p.is_absolute():
+        return output_root
+    for mount in dg.CONTAINER_MOUNTS:
+        try:
+            rel = p.resolve().relative_to((REPO / mount).resolve())
+        except ValueError:
+            continue
+        return str(Path(mount) / rel) if str(rel) != "." else mount
+    return output_root
 
 
 def _configs() -> list[Path]:
@@ -138,6 +153,8 @@ def build_app(push_python: str):
             v = form.get(k)
             if v is not None and v != "":
                 values[k] = int(v) if kind == "int" else float(v) if kind == "float" else str(v)
+        if "output_root" in values:
+            values["output_root"] = to_container_path(values["output_root"])
         values["upload_to_hf"] = "upload_to_hf" in form
         values["private"] = "private" in form
         text = dg.toggle_rows(dg.set_settings(src.read_text(), values), set(form.getlist("task")))
@@ -145,7 +162,8 @@ def build_app(push_python: str):
         try:
             dg.RunConfig.load(dst)
         except Exception as e:  # noqa: BLE001 (shown on the page)
-            return RedirectResponse(f"/?config={dst.name}&message=Saved, but the config is not valid: {e}", 303)
+            return RedirectResponse(f"/?config={dst.name}&message=Saved, but the config is not valid, not started: "
+                                    f"{e}", 303)
         if action != "start":
             return RedirectResponse(f"/?config={dst.name}&message=Saved {dst.name}", 303)
         if _running():
@@ -156,7 +174,11 @@ def build_app(push_python: str):
         cmd = ["docker", "exec", "-d", "-e", f"SIM2REAL_CODE_VERSION={_code_version()}",
                "-e", f"PYTHONPATH={CONTAINER_REPO}/source", "-w", f"{CONTAINER_REPO}/source", CONTAINER, "bash", "-c",
                f"/usr/local/bin/python -m sim_to_real_so101.scripts.generate_dataset --config {rel} > {log} 2>&1"]
-        subprocess.run(cmd, check=True)
+        subprocess.run(["docker", "exec", CONTAINER, "mkdir", "-p", f"{CONTAINER_REPO}/{cfg.output_root}"], check=False)
+        started = subprocess.run(cmd, capture_output=True, text=True)
+        if started.returncode != 0:
+            return RedirectResponse(f"/?config={dst.name}&message=Not started: docker exec failed: "
+                                    f"{(started.stderr or started.stdout).strip()[:300]}", 303)
         STATE.update(run=cfg, push=None, push_log="")
         return RedirectResponse(f"/?config={dst.name}&message=Started {cfg.run_name}", 303)
 
@@ -177,6 +199,8 @@ def build_app(push_python: str):
                 if tail:
                     lines.append(f"{split}: {tail[-1][-300:]}")
         running = _running()
+        if not running and not main_log.exists():
+            lines.append(f"No log at {main_log}: the run did not start (check the container: docker ps).")
         done = any("ALL CHECKS PASS" in ln or "SOME CHECKS FAILED" in ln for ln in lines)
         if done and cfg.upload_to_hf and STATE["push"] is None and any("ALL CHECKS PASS" in ln for ln in lines):
             STATE["push"] = threading.Thread(target=_push, args=(cfg, push_python), daemon=True)

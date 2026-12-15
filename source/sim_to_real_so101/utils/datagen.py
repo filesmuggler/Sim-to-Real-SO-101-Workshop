@@ -28,6 +28,22 @@ import yaml
 from .vial_instructions import InstructionLabeler, put_task, reference_text, reorient_task
 
 CAP_COLORS = ("blue", "red", "pink")
+CONTAINER_MOUNTS = ("datasets", "outputs")  # repo folders the sim container mounts: the only places it can write to
+
+
+def output_root_problem(output_root: str) -> str | None:
+    """Why the sim container can't write datasets to this folder (relative to the repo), or None."""
+    from pathlib import PurePosixPath
+
+    p = PurePosixPath(str(output_root))
+    if p.is_absolute() or ".." in p.parts or not p.parts or p.parts[0] not in CONTAINER_MOUNTS:
+        return (f"output_root {output_root!r} is not reachable from the sim container: it can only write to the "
+                f"repo's {' or '.join(CONTAINER_MOUNTS)} folders or a subfolder (e.g. datasets/act_v1); anything "
+                f"else would stay inside the container. To write to another disk, make datasets/ a link to it (the "
+                f"web page then accepts that disk's path), or copy the dataset after the run.")
+    return None
+
+
 SEED_OFFSETS = {"train": 0, "val": 1_000_000, "test": 2_000_000}
 
 
@@ -218,6 +234,9 @@ class RunConfig:
         return cfg
 
     def validate(self):
+        problem = output_root_problem(self.output_root)
+        if problem:
+            raise ValueError(problem)
         if self.recovery_demo_fraction:
             raise ValueError("recovery_demo_fraction > 0 needs the recovery-demo controller (#30)")
         if self.label_mode != "single":
