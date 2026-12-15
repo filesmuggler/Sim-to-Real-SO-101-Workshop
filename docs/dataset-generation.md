@@ -75,8 +75,8 @@ container starts). Then `output_root: datasets` writes there.
 
 **If the sim crashes, start the same config again.** A run that stops part-way resumes: a split folder that
 already has episodes keeps them, the quotas count them, and the scenes continue after the last saved scene, so
-no scene seed is used twice. A split whose recording dies from a signal (a crash, exit code < 0) is resumed
-automatically, up to `--retries` times (default 2); its later logs are `<run>_train.retry1.log` and so on, and
+no scene seed is used twice. A split whose recording crashes (exit code < 0, or 139, 134 or 135 from Isaac Sim's
+crash reporter) is resumed automatically, up to `--retries` times (default 5); its later logs are `<run>_train.retry1.log` and so on, and
 `meta/datagen_report.json` gets a `resumed` entry. A split whose folder has `meta/datagen_report.json` is
 finished and is skipped. Resuming refuses if the config differs from `<output_root>/<run>.config.yaml`, the one
 the folders were recorded with. On the page, press "Save and start" again with the config unchanged.
@@ -202,6 +202,13 @@ episode. To finish a run that stopped there, rerun with `--skip_recording` (it m
 shown `[omni.syntheticdata.plugin] OgnSdOnNewFrame : frames [...] discarded` a few times before. It is a crash
 inside Isaac Sim, not in our code. Until then a run could not continue after a crash, so it lost the split. The saved episodes were intact (the recorder finalizes the
 dataset after every episode). Fix: the split resumes from what it saved, automatically after a crash (above).
+
+**`[DATAGEN] train recording failed (exit code 139)` and the split log ends in the same
+`libomni.syntheticdata.plugin.so` crash report, with `terminating this process with exit code 139.`** Cause: the
+same Isaac Sim crash (2.4 hours into resuming `so101_vials_lang_big_v1`, at 476 saved episodes), but this time its
+crash reporter finished and exited with 128 + SIGSEGV = 139 instead of the process dying from the signal (-11).
+The automatic resume only treated exit codes < 0 as crashes, so it gave up. Fix: exit codes 139, 134 and 135
+count as crashes too, and `--retries` defaults to 5, since a long run can crash more than twice.
 
 **The page says "not running" right after "Save and start", and there is no log.** Cause: `output_root` was an
 absolute host path (`/media/...`). The sim container only mounts the repo's `datasets/` and `outputs/`, so the
