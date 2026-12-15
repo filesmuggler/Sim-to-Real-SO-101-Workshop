@@ -14,8 +14,8 @@ Runs inside the sim container (it starts the IK agent for each split):
    ``--dataset.eval_split`` = the printed value holds out exactly the copied validation episodes, per task.
 3. Checks both datasets (``meta/datagen_checks.json``) and prints PASS / FAIL per check.
 
-Crashes: Isaac Sim can segfault after hours (exit code -11). A split whose recording dies from a signal is
-resumed automatically, up to ``--retries`` times: its saved episodes are kept, the quotas count them, and the
+Crashes: Isaac Sim can segfault after hours (exit code -11, or 139 when its crash reporter exits itself). A split
+whose recording crashes is resumed automatically, up to ``--retries`` times: its saved episodes are kept, the quotas count them, and the
 scenes continue after the last saved one. Starting the same config again resumes too; a split folder that has
 ``meta/datagen_report.json`` is finished and is not recorded again. Resuming refuses if the config changed.
 
@@ -42,9 +42,20 @@ def _log(msg):
     print(f"[DATAGEN] {msg}", flush=True)
 
 
+def _crash_signal(rc: int) -> int | None:
+    """The signal a sim crash died from, or None for an ordinary error exit.
+
+    A process killed by a signal has exit code -N. Isaac Sim's crash reporter catches SIGSEGV, SIGABRT and SIGBUS,
+    writes its report and exits itself with 128 + N (139, 134, 135), so those count as crashes too.
+    """
+    if rc < 0:
+        return -rc
+    return rc - 128 if rc in (134, 135, 139) else None
+
+
 def run_split(cfg_path: Path, split: str, repo_id: str, root: Path, num_envs: int, log: Path, extra: list[str],
-              retries: int = 2) -> None:
-    """Record one split; if the sim dies from a signal (a crash, exit code < 0), resume it up to ``retries`` times."""
+              retries: int = 5) -> None:
+    """Record one split; if the sim crashes (see ``_crash_signal``), resume it up to ``retries`` times."""
     cmd = [sys.executable, "-m", "sim_to_real_so101.scripts.ik_pick_place_agent", "--plan", str(cfg_path),
            "--split", split, "--num_envs", str(num_envs), "--repo_id", repo_id, "--repo_root", str(root),
            "--rgb_only", "--camera_hz", "30", *extra]
@@ -62,9 +73,10 @@ def run_split(cfg_path: Path, split: str, repo_id: str, root: Path, num_envs: in
         _log(f"{split}: finished in {(time.time() - t0) / 60:.1f} min, exit code {rc}")
         if rc == 0:
             return
-        if rc > 0 or attempt == retries:  # an error in our code or the config: rerunning won't help
+        sig = _crash_signal(rc)
+        if sig is None or attempt == retries:  # an error in our code or the config: rerunning won't help
             raise SystemExit(f"[DATAGEN] {split} recording failed (exit code {rc}), see {path}")
-        _log(f"{split}: the sim crashed (signal {-rc}); resuming ({attempt + 1} of {retries})")
+        _log(f"{split}: the sim crashed (signal {sig}, exit code {rc}); resuming ({attempt + 1} of {retries})")
 
 
 def _jsonl(path: Path) -> list[dict]:
@@ -126,7 +138,7 @@ def main():
     ap.add_argument("--run_name", default=None, help="Override the run name (and the dataset folders).")
     ap.add_argument("--output_root", default=None)
     ap.add_argument("--skip_recording", action="store_true", help="Only merge and check existing split folders.")
-    ap.add_argument("--retries", type=int, default=2, help="Resume a split this many times after a sim crash.")
+    ap.add_argument("--retries", type=int, default=5, help="Resume a split this many times after a sim crash.")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="More ik_pick_place_agent arguments.")
     args = ap.parse_args()
 
