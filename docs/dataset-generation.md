@@ -163,6 +163,10 @@ uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
 
 - **Settings.** Choose a config and edit the run name, repo ids, episode count, validation fraction, seed,
   envs and output folder (`datasets/…` or `outputs/…`: the only folders the container can write to). "Save as" writes a new config file.
+- **Total episodes.** Training + validation episodes. Change it instead of "Training episodes" to size a run by
+  its total: the page sets the training episodes so that training + validation comes to that total (or the
+  nearest total the validation fraction allows) and preferring an exact per-task split, e.g. 1,100 → 1,000 + 100.
+  If both fields change, the total wins.
 - **Task matrix.** The matrix is a list of checkboxes, with the train + validation quota next to each row.
   Ticking a row uncomments its line in the config; unticking comments it out. Settings are rewritten in place,
   so hand edits and comments survive.

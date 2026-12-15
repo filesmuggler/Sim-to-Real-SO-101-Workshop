@@ -269,6 +269,21 @@ class RunConfig:
         return round(self.episodes * self.validation_fraction)
 
 
+def episodes_for_total(total: int, validation_fraction: float) -> int:
+    """The training episode count whose training + validation episodes come to ``total``, or nearest to it.
+
+    Among counts that hit ``total``, one where training is a whole multiple of validation is preferred: then
+    every task's validation share is exact (see :func:`quotas`).
+    """
+    guess = round(total / (1 + validation_fraction))
+
+    def score(e):
+        v = round(e * validation_fraction)
+        return abs(e + v - total), not (v > 0 and e % v == 0), abs(e - guess)
+
+    return min(range(max(1, guess - 10), guess + 11), key=score)
+
+
 # ------------------------------------------------------------------------------------------------------ quotas
 def _largest_remainder(total: int, weights: dict) -> dict:
     s = sum(weights.values())
