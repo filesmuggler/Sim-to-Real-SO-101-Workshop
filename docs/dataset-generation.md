@@ -178,6 +178,17 @@ uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
 
 ## Lessons learned
 
+**The machine runs out of memory and reboots about 80 minutes into a run; the train log's throughput lines show
+`writer backlog` climbing (3, 9, 13, 20, ... 39).** Cause: a finished episode waits in RAM until the writer thread
+has encoded its videos and saved it, about 1.1 GB per episode (700 frames, two cameras). The 11-task language
+config produced about 160 episodes an hour, faster than the writer saves them (about 130 an hour), so the queue
+grew without limit: 39 waiting episodes were about 43 GB, on top of Isaac Sim. The ACT config was slower (about
+96 an hour) and its backlog stayed at 0–2. Fix: the agent pauses the sim while `--max_writer_backlog` episodes
+(default 6) wait, until half are written. The sim only advances in `env.step`, so the pause changes nothing in the
+episodes. The throughput line says how long it has paused (`paused for the writer N s`). The run resumed from its
+173 saved episodes; the half-written `data/chunk-000/file-173.parquet` ("Parquet magic bytes not found in footer")
+was removed by the resume.
+
 **Recording and merge finish, then the checks fail with `OSError: [Errno 24] Too many open files:
 '.../videos/observation.images.ego/chunk-000/file-510.mp4'`, and nothing is uploaded.** Cause: LeRobot keeps an
 open decoder and file handle for every mp4 it has read (`_default_decoder_cache`). With one file per episode and

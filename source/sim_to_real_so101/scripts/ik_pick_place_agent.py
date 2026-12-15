@@ -122,6 +122,10 @@ parser.add_argument("--record_fps", type=int, default=30, help="Dataset fps; env
 parser.add_argument("--record_buffer_s", type=float, default=120.0,
                     help="Longest episode buffered per env, in seconds (CPU RAM: ~1.6 MB per frame for the two cameras). "
                          "Longer episodes are discarded.")
+parser.add_argument("--max_writer_backlog", type=int, default=6,
+                    help="Pause the sim while this many finished episodes wait to be written (each holds ~1 GB of CPU "
+                         "RAM until it is saved). Without a limit the queue grows whenever episodes finish faster than "
+                         "the writer encodes them, until the machine runs out of memory.")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.enable_cameras = True
@@ -630,7 +634,16 @@ def main():
         state[i] = "idle"
         return False
 
+    paused_s = 0.0  # time the sim waited for the writer
     while simulation_app.is_running() and any(s != "idle" for s in state):
+        if recorder is not None and recorder.backlog() >= args_cli.max_writer_backlog:
+            # the sim only advances in env.step, so pausing here changes nothing in the episodes
+            t_pause = time.time()
+            print(f"[RECORD] writer backlog {recorder.backlog()}: pausing the sim until it is down to "
+                  f"{args_cli.max_writer_backlog // 2}", flush=True)
+            while recorder.backlog() > args_cli.max_writer_backlog // 2:
+                time.sleep(0.5)
+            paused_s += time.time() - t_pause
         with torch.inference_mode():
             actions = hold.clone()
             for i, c in enumerate(ctrls):
@@ -687,7 +700,8 @@ def main():
             placed_now = total_placed + sum(len(c.placed) for i, c in enumerate(ctrls) if state[i] == "running")
             print(f"[INFO]: {time.time() - t_start:.0f} s: {n_done} scene(s) done, {placed_now} vials placed | last "
                   f"{dt:.0f} s: {(step - steps_at_report) / dt:.1f} steps/s, {3600 * (placed_now - placed_at_report) / dt:.0f} "
-                  f"vials/h" + (f", {recorder.queued} episodes saved, writer backlog {recorder.backlog()}" if recorder else "")
+                  f"vials/h" + (f", {recorder.queued} episodes saved, writer backlog {recorder.backlog()}, paused "
+                                f"for the writer {paused_s:.0f} s" if recorder else "")
                   + (f" | plan: {PLAN.progress()}" if PLAN is not None else ""), flush=True)
             t_report, placed_at_report, steps_at_report = time.time(), placed_now, step
     if stop_reason:
