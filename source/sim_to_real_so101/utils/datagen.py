@@ -517,6 +517,7 @@ def recorded_so_far(root) -> tuple[list[dict], list]:
 
     The recorder finalizes the dataset after every episode and then appends the episode's line to
     ``meta/scene_labels.jsonl``, so after a crash the episodes in ``meta/episodes`` and the label lines must agree.
+    A crash between the two leaves the last episode without a label line: that episode is dropped.
     A crash while an episode was being saved can leave its data or video file without an episode: those are
     returned as unused (the next episode would otherwise be written into them).
     """
@@ -532,18 +533,69 @@ def recorded_so_far(root) -> tuple[list[dict], list]:
     tables = [pq.read_table(f) for f in sorted(glob.glob(str(root / "meta" / "episodes" / "*" / "*.parquet")))]
     episodes = [r for t in tables for r in t.to_pylist()]
     n = json.load(open(root / "meta" / "info.json"))["total_episodes"] if (root / "meta" / "info.json").exists() else 0
+    if (len(episodes) == n == len(rows) + 1 and n > 1
+            and sorted(r["episode_index"] for r in rows) == list(range(n - 1))):
+        # the crash came after the last episode was saved but before its label line was written: drop that episode
+        _drop_last_episode(root, episodes)
+        return recorded_so_far(root)
     if not (len(episodes) == n == len(rows)) or sorted(r["episode_index"] for r in rows) != list(range(n)):
         raise ValueError(f"{root}: {n} episodes in meta/info.json, {len(episodes)} in meta/episodes, {len(rows)} "
                          f"label lines in meta/scene_labels.jsonl; they must agree to resume. Move the folder away "
                          f"and record the split again.")
-    used = set()
-    for e in episodes:
-        used.add(root / "data" / f"chunk-{e['data/chunk_index']:03d}" / f"file-{e['data/file_index']:03d}.parquet")
-        for k in e:
-            if k.startswith("videos/") and k.endswith("/file_index"):
-                key = k[len("videos/"):-len("/file_index")]
-                used.add(root / "videos" / key / f"chunk-{e[f'videos/{key}/chunk_index']:03d}"
-                         / f"file-{e[k]:03d}.mp4")
+    used = {f for e in episodes for f in _episode_files(root, e)}
     files = [Path(f) for f in glob.glob(str(root / "data" / "*" / "*.parquet"))
              + glob.glob(str(root / "videos" / "*" / "*" / "*.mp4"))]
     return rows, sorted(f for f in files if f not in used)
+
+
+def _episode_files(root, e) -> list:
+    """The data, video and meta/episodes files an episode row points to."""
+    from pathlib import Path
+
+    root = Path(root)
+    files = [root / "data" / f"chunk-{e['data/chunk_index']:03d}" / f"file-{e['data/file_index']:03d}.parquet",
+             root / "meta" / "episodes" / f"chunk-{e['meta/episodes/chunk_index']:03d}"
+             / f"file-{e['meta/episodes/file_index']:03d}.parquet"]
+    for k in e:
+        if k.startswith("videos/") and k.endswith("/file_index"):
+            key = k[len("videos/"):-len("/file_index")]
+            files.append(root / "videos" / key / f"chunk-{e[f'videos/{key}/chunk_index']:03d}" / f"file-{e[k]:03d}.mp4")
+    return files
+
+
+def _drop_last_episode(root, episodes: list[dict]) -> None:
+    """Remove the last saved episode: its files, its share of meta/info.json, and meta/stats.json recomputed.
+
+    Only for an episode that has its files to itself (the recorder writes one data, video and meta/episodes file per
+    episode); otherwise it raises. The stats are re-aggregated from the other episodes' per-episode stats, which is
+    what LeRobot's running aggregate gives too.
+    """
+    import json
+    from pathlib import Path
+
+    import numpy as np
+    from lerobot.datasets.compute_stats import aggregate_stats
+    from lerobot.datasets.utils import unflatten_dict, write_info, write_stats
+
+    root = Path(root)
+    last = max(episodes, key=lambda e: e["episode_index"])
+    rest = [e for e in episodes if e is not last]
+    mine = _episode_files(root, last)
+    shared = set(mine) & {f for e in rest for f in _episode_files(root, e)}
+    if shared:
+        raise ValueError(f"{root}: episode {last['episode_index']} has no label line but shares {sorted(shared)} with "
+                         f"other episodes, so it can't be dropped. Move the folder away and record the split again.")
+    print(f"[PLAN] episode {last['episode_index']} was saved but its label line wasn't (the sim crashed in between): "
+          f"dropping it", flush=True)
+    stats = aggregate_stats([
+        {feat: {s: np.array(v) for s, v in d.items()}
+         for feat, d in unflatten_dict({k[len("stats/"):]: v for k, v in e.items() if k.startswith("stats/")}).items()}
+        for e in rest])
+    info = json.load(open(root / "meta" / "info.json"))
+    info["total_episodes"] -= 1
+    info["total_frames"] -= int(last["length"])
+    info["splits"] = {"train": f"0:{info['total_episodes']}"}
+    write_stats(stats, root)
+    write_info(info, root)
+    for f in mine:
+        f.unlink(missing_ok=True)
