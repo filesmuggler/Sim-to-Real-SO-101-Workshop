@@ -210,6 +210,15 @@ crash reporter finished and exited with 128 + SIGSEGV = 139 instead of the proce
 The automatic resume only treated exit codes < 0 as crashes, so it gave up. Fix: exit codes 139, 134 and 135
 count as crashes too, and `--retries` defaults to 5, since a long run can crash more than twice.
 
+**Resuming fails within seconds with `ValueError: ...: 476 episodes in meta/info.json, 476 in meta/episodes, 475
+label lines in meta/scene_labels.jsonl; they must agree to resume.`** Cause: the sim crashed after the recorder
+had saved and finalized episode 475 but before it appended that episode's line to `meta/scene_labels.jsonl`. The
+label holds the scene layout and the request, which can't be rebuilt from the saved episode. Fix: on resume, an
+episode with no label line that is the last one is dropped: its data, video and `meta/episodes` files are removed,
+`meta/info.json` is updated, and `meta/stats.json` is re-aggregated from the other episodes' per-episode stats
+(the same result as LeRobot's running aggregate, to 4e-8). The log says
+`[PLAN] episode 475 was saved but its label line wasn't (the sim crashed in between): dropping it`.
+
 **The page says "not running" right after "Save and start", and there is no log.** Cause: `output_root` was an
 absolute host path (`/media/...`). The sim container only mounts the repo's `datasets/` and `outputs/`, so the
 command to start the run failed inside it. Fix: the config is now rejected unless `output_root` is `datasets`,
