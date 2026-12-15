@@ -88,6 +88,13 @@ def _page(cfg_path: Path, message: str = "") -> str:
     opts = "".join(f'<option value="{p.name}" {"selected" if p == cfg_path else ""}>{p.name}</option>' for p in _configs())
     fields = "".join(
         f'<label>{label}<input name="{k}" value="{html.escape(str(raw.get(k, "")))}"></label>' for k, label, _ in SETTINGS)
+    try:
+        total = int(raw["episodes"]) + round(int(raw["episodes"]) * float(raw.get("validation_fraction", 0.1)))
+    except (KeyError, TypeError, ValueError):
+        total = ""
+    # change it to set the training episodes from the total (it wins over "Training episodes" when both change)
+    fields += (f'<label>Total episodes (training + validation)<input name="total_episodes" value="{total}"></label>'
+               f'<input type="hidden" name="total_shown" value="{total}">')
     rows, group = [], None
     for row in dg.task_matrix():
         head = f"{row['verb'].capitalize()}, {dg.GROUP_TITLES[row['group']]}"
@@ -155,6 +162,23 @@ def build_app(push_python: str):
                 values[k] = int(v) if kind == "int" else float(v) if kind == "float" else str(v)
         if "output_root" in values:
             values["output_root"] = to_container_path(values["output_root"])
+        note = ""
+        total = str(form.get("total_episodes", "")).strip()
+        if total and total != str(form.get("total_shown", "")).strip():  # the total was edited: it sets the split
+            try:
+                total = int(total)
+            except ValueError:
+                return RedirectResponse(f"/?config={src.name}&message=Total episodes must be a whole number, "
+                                        f"not saved", 303)
+            import yaml
+
+            fraction = values.get("validation_fraction",
+                                  (yaml.safe_load(src.read_text()) or {}).get("validation_fraction", 0.1))
+            values["episodes"] = dg.episodes_for_total(total, fraction)
+            n_val = round(values["episodes"] * fraction)
+            note = (f" (total {total}: {values['episodes']} training + {n_val} validation"
+                    + ("" if values["episodes"] + n_val == total else f" = {values['episodes'] + n_val}, the nearest "
+                       f"total this validation fraction allows") + ")")
         values["upload_to_hf"] = "upload_to_hf" in form
         values["private"] = "private" in form
         text = dg.toggle_rows(dg.set_settings(src.read_text(), values), set(form.getlist("task")))
@@ -165,7 +189,7 @@ def build_app(push_python: str):
             return RedirectResponse(f"/?config={dst.name}&message=Saved, but the config is not valid, not started: "
                                     f"{e}", 303)
         if action != "start":
-            return RedirectResponse(f"/?config={dst.name}&message=Saved {dst.name}", 303)
+            return RedirectResponse(f"/?config={dst.name}&message=Saved {dst.name}{note}", 303)
         if _running():
             return RedirectResponse(f"/?config={dst.name}&message=A generation is already running", 303)
         rel = dst.relative_to(REPO / "source")
@@ -173,6 +197,8 @@ def build_app(push_python: str):
         log = f"{CONTAINER_REPO}/{cfg.output_root}/datagen_{cfg.run_name}.log"
         cmd = ["docker", "exec", "-d", "-e", f"SIM2REAL_CODE_VERSION={_code_version()}",
                "-e", f"PYTHONPATH={CONTAINER_REPO}/source", "-w", f"{CONTAINER_REPO}/source", CONTAINER, "bash", "-c",
+               # a restart resumes the run: keep the earlier main log next to the new one
+               f"[ -f {log} ] && mv {log} {log[:-4]}.$(date -r {log} +%Y%m%d_%H%M%S).log; "
                f"/usr/local/bin/python -m sim_to_real_so101.scripts.generate_dataset --config {rel} > {log} 2>&1"]
         subprocess.run(["docker", "exec", CONTAINER, "mkdir", "-p", f"{CONTAINER_REPO}/{cfg.output_root}"], check=False)
         started = subprocess.run(cmd, capture_output=True, text=True)
@@ -180,7 +206,7 @@ def build_app(push_python: str):
             return RedirectResponse(f"/?config={dst.name}&message=Not started: docker exec failed: "
                                     f"{(started.stderr or started.stdout).strip()[:300]}", 303)
         STATE.update(run=cfg, push=None, push_log="")
-        return RedirectResponse(f"/?config={dst.name}&message=Started {cfg.run_name}", 303)
+        return RedirectResponse(f"/?config={dst.name}&message=Started {cfg.run_name}{note}", 303)
 
     @app.get("/status", response_class=PlainTextResponse)
     def status():
@@ -193,8 +219,11 @@ def build_app(push_python: str):
         if main_log.exists():
             lines += [ln for ln in main_log.read_text(errors="replace").splitlines() if "[DATAGEN]" in ln]
         for split in ("train", "val"):
-            log = out_dir / f"{cfg.run_name}_{split}.log"
-            if log.exists():
+            # the newest of <run>_<split>.log and its .retryN.log (a split resumed after a sim crash)
+            logs = sorted(out_dir.glob(f"{cfg.run_name}_{split}.*log"), key=lambda f: f.stat().st_mtime)
+            logs = [f for f in logs if f.name == f"{cfg.run_name}_{split}.log" or ".retry" in f.name]
+            if logs:
+                log = logs[-1]
                 tail = [ln for ln in log.read_text(errors="replace").splitlines() if "plan:" in ln or "[PLAN]" in ln]
                 if tail:
                     lines.append(f"{split}: {tail[-1][-300:]}")

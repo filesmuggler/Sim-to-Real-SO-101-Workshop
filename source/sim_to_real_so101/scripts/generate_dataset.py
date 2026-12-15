@@ -14,6 +14,11 @@ Runs inside the sim container (it starts the IK agent for each split):
    ``--dataset.eval_split`` = the printed value holds out exactly the copied validation episodes, per task.
 3. Checks both datasets (``meta/datagen_checks.json``) and prints PASS / FAIL per check.
 
+Crashes: Isaac Sim can segfault after hours (exit code -11). A split whose recording dies from a signal is
+resumed automatically, up to ``--retries`` times: its saved episodes are kept, the quotas count them, and the
+scenes continue after the last saved one. Starting the same config again resumes too; a split folder that has
+``meta/datagen_report.json`` is finished and is not recorded again. Resuming refuses if the config changed.
+
 Overrides for a quick test: ``--episodes 20 --validation_fraction 0.15 --num_envs 4 --run_name test``.
 Push and the dataset cards: ``scripts/datagen_push.py`` on the host.
 """
@@ -37,17 +42,29 @@ def _log(msg):
     print(f"[DATAGEN] {msg}", flush=True)
 
 
-def run_split(cfg_path: Path, split: str, repo_id: str, root: Path, num_envs: int, log: Path, extra: list[str]) -> None:
+def run_split(cfg_path: Path, split: str, repo_id: str, root: Path, num_envs: int, log: Path, extra: list[str],
+              retries: int = 2) -> None:
+    """Record one split; if the sim dies from a signal (a crash, exit code < 0), resume it up to ``retries`` times."""
     cmd = [sys.executable, "-m", "sim_to_real_so101.scripts.ik_pick_place_agent", "--plan", str(cfg_path),
            "--split", split, "--num_envs", str(num_envs), "--repo_id", repo_id, "--repo_root", str(root),
            "--rgb_only", "--camera_hz", "30", *extra]
-    _log(f"{split}: {' '.join(cmd)} > {log}")
-    t0 = time.time()
-    with open(log, "w") as f:
-        rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=REPO).returncode
-    _log(f"{split}: finished in {(time.time() - t0) / 60:.1f} min, exit code {rc}")
-    if rc != 0:
-        raise SystemExit(f"[DATAGEN] {split} recording failed (exit code {rc}), see {log}")
+    for attempt in range(retries + 1):
+        if root.exists():
+            _log(f"{split}: {root} has episodes from an interrupted recording; resuming it")
+        path = log if attempt == 0 else log.with_name(f"{log.stem}.retry{attempt}{log.suffix}")
+        if attempt == 0 and path.exists():  # an earlier start of this run: keep its log
+            path.rename(path.with_name(f"{path.stem}.{time.strftime('%Y%m%d_%H%M%S', time.localtime(path.stat().st_mtime))}"
+                                       f"{path.suffix}"))
+        _log(f"{split}: {' '.join(cmd)} > {path}")
+        t0 = time.time()
+        with open(path, "w") as f:
+            rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=REPO).returncode
+        _log(f"{split}: finished in {(time.time() - t0) / 60:.1f} min, exit code {rc}")
+        if rc == 0:
+            return
+        if rc > 0 or attempt == retries:  # an error in our code or the config: rerunning won't help
+            raise SystemExit(f"[DATAGEN] {split} recording failed (exit code {rc}), see {path}")
+        _log(f"{split}: the sim crashed (signal {-rc}); resuming ({attempt + 1} of {retries})")
 
 
 def _jsonl(path: Path) -> list[dict]:
@@ -109,6 +126,7 @@ def main():
     ap.add_argument("--run_name", default=None, help="Override the run name (and the dataset folders).")
     ap.add_argument("--output_root", default=None)
     ap.add_argument("--skip_recording", action="store_true", help="Only merge and check existing split folders.")
+    ap.add_argument("--retries", type=int, default=2, help="Resume a split this many times after a sim crash.")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="More ik_pick_place_agent arguments.")
     args = ap.parse_args()
 
@@ -130,6 +148,12 @@ def main():
         eff_text = f"# overrides: {json.dumps(overrides)}\n" + set_settings(original, overrides)
     run = raw["run_name"]
     cfg_path = out_dir / f"{run}.config.yaml"
+    train_root, val_root, final_root = out_dir / f"{run}_train_only", out_dir / f"{run}_val", out_dir / run
+    started = [r for r in (train_root, val_root) if r.exists()]
+    if started and not args.skip_recording and cfg_path.exists() and cfg_path.read_text() != eff_text:
+        raise SystemExit(f"[DATAGEN] {', '.join(map(str, started))} were recorded with a different config "
+                         f"({cfg_path}); a resumed run must use the same one. Restore it, or move the folders away "
+                         f"to start over.")
     cfg_path.write_text(eff_text)
     cfg = RunConfig.load(cfg_path)
     q = quotas(cfg)
@@ -137,12 +161,13 @@ def main():
          f"eval_split {q['eval_split']:.6f} ({'exact per task' if q['exact_eval_split'] else 'approximate per task'})")
     for split in ("train", "val"):
         _log(f"{split} quotas: {q[split]['rows']} | by vials on the table {q[split]['counts']}")
-    train_root, val_root, final_root = out_dir / f"{run}_train_only", out_dir / f"{run}_val", out_dir / run
     if not args.skip_recording:
         for split, repo, root in (("train", f"{cfg.repo_id}_train_only", train_root), ("val", cfg.val_repo_id, val_root)):
-            if root.exists():
-                raise SystemExit(f"[DATAGEN] {root} exists; move it away or pass --skip_recording")
-            run_split(cfg_path, split, repo, root, cfg.num_envs, out_dir / f"{run}_{split}.log", args.extra)
+            if (root / "meta" / "datagen_report.json").exists():
+                _log(f"{split}: {root} is already recorded (meta/datagen_report.json), skipping it")
+                continue
+            run_split(cfg_path, split, repo, root, cfg.num_envs, out_dir / f"{run}_{split}.log", args.extra,
+                      args.retries)
     n_train = merge(cfg, train_root, val_root, final_root)
     n_val = len(_jsonl(val_root / "meta" / "scene_labels.jsonl"))
     write_split_meta(cfg, eff_text, {"training": final_root, "validation": val_root}, n_train, n_val, q["eval_split"])

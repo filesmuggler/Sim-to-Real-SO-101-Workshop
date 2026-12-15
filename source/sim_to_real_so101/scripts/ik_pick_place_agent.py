@@ -39,6 +39,7 @@ See docs/ik-pick-place.md for how it works.
 """
 
 import argparse
+import os
 
 from isaaclab.app import AppLauncher
 
@@ -74,6 +75,9 @@ parser.add_argument("--seed", type=int, default=101,
                     help="Base seed: scene k is seeded with --seed + --scene_seed_offset + k.")
 parser.add_argument("--scene_seed_offset", type=int, default=0,
                     help="Added to every scene seed, to give a run its own seed range (e.g. 1000000 for validation).")
+parser.add_argument("--first_scene", type=int, default=0,
+                    help="Number of the first scene (its seed is --seed + --scene_seed_offset + this). Set by --plan when "
+                         "it resumes an interrupted recording.")
 parser.add_argument("--no_scene_seeds", action="store_true", default=False,
                     help="Don't seed each scene (the old behaviour: one seed for the run, several envs may reset together).")
 parser.add_argument("--no_return_home", action="store_true", default=False,
@@ -110,7 +114,9 @@ parser.add_argument("--generic_prob", type=float, default=0.2,
 parser.add_argument("--plan", type=str, default=None,
                     help="A dataset generation config (configs/datagen/*.yaml): the vials and instructions are chosen to "
                          "fill its task quotas for --split, which also sets the seeds, the episode count, the labels "
-                         "and the picks per scene. Used by scripts/generate_dataset.py.")
+                         "and the picks per scene. Used by scripts/generate_dataset.py. If --repo_root already holds "
+                         "episodes of this split (a recording that crashed), it resumes: the saved episodes count "
+                         "towards the quotas and the scenes continue after the last saved one.")
 parser.add_argument("--split", choices=["train", "val"], default="train", help="With --plan: which split to record.")
 parser.add_argument("--record_fps", type=int, default=30, help="Dataset fps; env steps are subsampled to it.")
 parser.add_argument("--record_buffer_s", type=float, default=120.0,
@@ -120,6 +126,7 @@ AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.enable_cameras = True
 PLAN = None
+RESUMED = None  # with --plan: what an interrupted earlier recording of this split had saved
 if args_cli.plan:
     # the run config decides these; the command line can't contradict it
     import math as _math
@@ -133,6 +140,27 @@ if args_cli.plan:
     args_cli.scene_seed_offset = _cfg.seed_offsets[args_cli.split]
     args_cli.num_dataset_episodes = PLAN.total
     args_cli.scenes = _math.ceil(_cfg.max_scenes_factor * PLAN.total)
+    if args_cli.repo_root and os.path.exists(os.path.join(args_cli.repo_root, "meta", "info.json")):
+        from sim_to_real_so101.utils.datagen import recorded_so_far
+
+        _rows, _unused = recorded_so_far(args_cli.repo_root)
+        for _f in _unused:  # half-written by the crash; the next episode would be written into its file
+            print(f"[PLAN] resume: removing {_f}, which no saved episode uses", flush=True)
+            os.remove(_f)
+        _saved = PLAN.resume(_rows)
+        args_cli.first_scene = max((r["scene"] for r in _rows), default=-1) + 1
+        args_cli.num_dataset_episodes = PLAN.total - _saved
+        args_cli.scenes = max(args_cli.scenes - args_cli.first_scene, 0)
+        RESUMED = {"episodes_before": _saved, "first_scene": args_cli.first_scene, "removed_files": len(_unused)}
+        print(f"[PLAN] resuming {args_cli.repo_root}: {PLAN.progress()}; scenes continue at {args_cli.first_scene}, "
+              f"{args_cli.scenes} scene(s) left in the budget", flush=True)
+        if args_cli.num_dataset_episodes <= 0 or PLAN.finished:  # it crashed after its last episode: just report
+            import json as _json
+
+            with open(os.path.join(args_cli.repo_root, "meta", "datagen_report.json"), "w") as _f:
+                _json.dump({**PLAN.report(), "resumed": RESUMED}, _f, indent=1)
+            print(f"[PLAN] {args_cli.repo_root} already has all {PLAN.total} episodes of this split", flush=True)
+            raise SystemExit(0)
     args_cli.max_vials = _cfg.max_picks_per_scene
     args_cli.instructions, args_cli.label_mode, args_cli.generic_prob = "scene", _cfg.label_mode, _cfg.generic_prob
     args_cli.task_name = args_cli.task_name or "Put the vial in the rack"
@@ -145,7 +173,6 @@ simulation_app = app_launcher.app
 """Rest everything follows."""
 
 import json
-import os
 import random
 import time
 from collections import deque
@@ -526,7 +553,9 @@ def main():
         from sim_to_real_so101.utils.run_info import run_record
 
         recorder.write_run(run_record(args_cli, first_episode_index=recorder.writer.dataset.meta.total_episodes,
-                                      num_envs=n_envs, scene_seed_first=args_cli.seed + args_cli.scene_seed_offset,
+                                      num_envs=n_envs,
+                                      scene_seed_first=args_cli.seed + args_cli.scene_seed_offset + args_cli.first_scene,
+                                      resumed=RESUMED,
                                       env_step_dt=u.step_dt, return_home=pp_cfg.return_home))
     # reset inside inference mode: the task's grasp/placement terms keep state tensors that were
     # created during env.step() (inference mode) and are updated in place on reset
@@ -541,7 +570,8 @@ def main():
             raise SystemExit("[ERROR]: --plan needs recording (--repo_id and --repo_root)")
         recorder.on_end = PLAN.on_episode_end
         print(f"[PLAN] {args_cli.plan}, split {args_cli.split}: quotas {PLAN.row_quota}, by vials on the table "
-              f"{PLAN.count_quota}; scene seeds from {args_cli.seed + args_cli.scene_seed_offset}", flush=True)
+              f"{PLAN.count_quota}; scene seeds from "
+              f"{args_cli.seed + args_cli.scene_seed_offset + args_cli.first_scene}", flush=True)
     robot = u.scene["robot"]
     hold = _t(robot.data.default_joint_pos)[:, :6].clone()  # action of an env that has no scene to run
     # each env is "running" a scene, "waiting" for its reset (one env is reset per step, so that each scene can be
@@ -549,7 +579,7 @@ def main():
     state = ["idle"] * n_envs
     queue = deque()  # waiting envs, in the order their scenes ended
     claimed = min(n_envs, n_scenes)  # scenes started or promised to a waiting env
-    started = 0  # scenes started: the next scene's number
+    started = args_cli.first_scene  # scenes started: the next scene's number
     scene_of = [None] * n_envs  # scene number each env is running
     scene_step = [0] * n_envs
     scene_t0 = [time.time()] * n_envs
@@ -677,6 +707,8 @@ def main():
         recorder.wait_until_written()
         if PLAN is not None:
             report = {**PLAN.report(), "scenes": n_done, "retried": recorder.retried, "saved": recorder.queued}
+            if RESUMED is not None:  # scenes, retried and saved count this last recording only
+                report["resumed"] = RESUMED
             path = os.path.join(str(recorder.writer.dataset_root), "meta", "datagen_report.json")
             with open(path, "w") as f:
                 json.dump(report, f, indent=1)

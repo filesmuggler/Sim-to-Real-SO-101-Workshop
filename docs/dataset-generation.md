@@ -73,6 +73,14 @@ To keep datasets on another disk, make the repo's `datasets` a link to a folder 
 `teleop` container (Docker resolves the link when it mounts the folder; the disk must be mounted before the
 container starts). Then `output_root: datasets` writes there.
 
+**If the sim crashes, start the same config again.** A run that stops part-way resumes: a split folder that
+already has episodes keeps them, the quotas count them, and the scenes continue after the last saved scene, so
+no scene seed is used twice. A split whose recording dies from a signal (a crash, exit code < 0) is resumed
+automatically, up to `--retries` times (default 2); its later logs are `<run>_train.retry1.log` and so on, and
+`meta/datagen_report.json` gets a `resumed` entry. A split whose folder has `meta/datagen_report.json` is
+finished and is skipped. Resuming refuses if the config differs from `<output_root>/<run>.config.yaml`, the one
+the folders were recorded with. On the page, press "Save and start" again with the config unchanged.
+
 For a quick test, override the size: `--episodes 30 --validation_fraction 0.3333333333 --run_name test
 --output_root outputs`. With `--skip_recording`, it merges and checks existing split folders again.
 
@@ -155,6 +163,10 @@ uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
 
 - **Settings.** Choose a config and edit the run name, repo ids, episode count, validation fraction, seed,
   envs and output folder (`datasets/…` or `outputs/…`: the only folders the container can write to). "Save as" writes a new config file.
+- **Total episodes.** Training + validation episodes. Change it instead of "Training episodes" to size a run by
+  its total: the page sets the training episodes so that training + validation comes to that total (or the
+  nearest total the validation fraction allows) and preferring an exact per-task split, e.g. 1,100 → 1,000 + 100.
+  If both fields change, the total wins.
 - **Task matrix.** The matrix is a list of checkboxes, with the train + validation quota next to each row.
   Ticking a row uncomments its line in the config; unticking comments it out. Settings are rewritten in place,
   so hand edits and comments survive.
@@ -165,6 +177,20 @@ uv run --with fastapi --with uvicorn --with pyyaml --with python-multipart \
   `datagen_push.py`.
 
 ## Lessons learned
+
+**Recording and merge finish, then the checks fail with `OSError: [Errno 24] Too many open files:
+'.../videos/observation.images.ego/chunk-000/file-510.mp4'`, and nothing is uploaded.** Cause: LeRobot keeps an
+open decoder and file handle for every mp4 it has read (`_default_decoder_cache`). With one file per episode and
+camera, the 660-episode dataset has 1,320 files, more than the container's limit of 1,024 open files. The upload
+runs only after the checks pass, so it never started. Fix: the leakage check clears that cache after each
+episode. To finish a run that stopped there, rerun with `--skip_recording` (it merges and checks again) and push.
+
+**`[DATAGEN] train recording failed (exit code -11)` after hours, and the split log ends in a crash report with
+`libomni.syntheticdata.plugin.so` at the top of the backtrace.** Cause: Isaac Sim segfaulted in its camera
+(synthetic data) graph, 4.3 hours into the 600-episode training split, at 414 saved episodes. The kit log had
+shown `[omni.syntheticdata.plugin] OgnSdOnNewFrame : frames [...] discarded` a few times before. It is a crash
+inside Isaac Sim, not in our code. Until then a run could not continue after a crash, so it lost the split. The saved episodes were intact (the recorder finalizes the
+dataset after every episode). Fix: the split resumes from what it saved, automatically after a crash (above).
 
 **The page says "not running" right after "Save and start", and there is no log.** Cause: `output_root` was an
 absolute host path (`/media/...`). The sim container only mounts the repo's `datasets/` and `outputs/`, so the
