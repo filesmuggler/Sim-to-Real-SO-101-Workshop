@@ -127,8 +127,15 @@ The generator exits with code 1 if a check fails, and `datagen_push.py` refuses 
 
 ## Publish it
 
-On the host, with LeRobot, `huggingface_hub` and matplotlib. First hand the folders to your user, because the
-container writes them as root:
+On the host, with LeRobot (with its `dataset` extra), `huggingface_hub` and matplotlib. One way to make that
+interpreter, which the page's `--push-python` also takes:
+
+```bash
+uv venv ~/.venvs/lerobot-push --python 3.12
+uv pip install --python ~/.venvs/lerobot-push/bin/python "lerobot[dataset]" matplotlib
+```
+
+First hand the folders to your user, because the container writes them as root:
 
 ```bash
 docker exec teleop chown -R $(id -u):$(id -g) /workspace/Sim-to-Real-SO-101-Workshop/datasets/<run> \
@@ -218,6 +225,13 @@ episode with no label line that is the last one is dropped: its data, video and 
 `meta/info.json` is updated, and `meta/stats.json` is re-aggregated from the other episodes' per-episode stats
 (the same result as LeRobot's running aggregate, to 4e-8). The log says
 `[PLAN] episode 475 was saved but its label line wasn't (the sim crashed in between): dropping it`.
+
+**The run finishes and the checks pass, but the page's push ends in `ImportError: 'datasets' is required but not
+installed. Install it with: pip install 'lerobot[dataset]'`.** Cause: the `--push-python` interpreter had plain
+`lerobot` (0.6.1), which no longer brings the Hugging Face `datasets` package without its `dataset` extra. The
+page only starts the push once, so it doesn't retry. Fix: `uv pip install --python <push python> "lerobot[dataset]"`,
+then run the push by hand: `<push python> source/sim_to_real_so101/scripts/datagen_push.py --root
+datasets/<run> --push`.
 
 **The page says "not running" right after "Save and start", and there is no log.** Cause: `output_root` was an
 absolute host path (`/media/...`). The sim container only mounts the repo's `datasets/` and `outputs/`, so the
