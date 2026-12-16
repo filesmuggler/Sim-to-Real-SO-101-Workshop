@@ -83,21 +83,32 @@ def recursive_add_extra_dim(obs: Dict) -> Dict:
     return obs
 
 
-# Steps executed per query when --action_horizon is not given. ACT is trained to play its whole chunk
-# (n_action_steps); re-planning after a few steps keeps restarting the slow first part of each chunk and the arm
-# hovers next to the object without grasping. Other servers (GR00T) keep the previous default of 16.
+# Steps executed per query when --action_horizon is not given: the policy's n_action_steps times the server's
+# action_repeat, as serve_policy.py reports them (1 for the real arm, whose loop runs at the dataset's 30 Hz). A
+# policy is trained to play n_action_steps of each chunk; re-planning after a few steps keeps restarting the slow
+# first part of each chunk and the arm hovers next to the object without grasping. Servers that don't report them
+# (run_gr00t_server.py, older serve_policy.py) get the old rule, with a warning: the whole chunk for ACT, else 16.
 FALLBACK_ACTION_HORIZON = 16
 
 
-def resolve_action_horizon(configured: int | None, info: Any, chunk_len: int) -> int:
-    """Return the configured horizon, else the whole chunk for an ACT server, else FALLBACK_ACTION_HORIZON."""
+def resolve_action_horizon(configured: int | None, info: Any, chunk_len: int) -> tuple[int, str]:
+    """(steps per query, source): the configured horizon ("flag"), else n_action_steps x action_repeat from the
+    server ("server"), else the whole chunk for an ACT server or FALLBACK_ACTION_HORIZON ("fallback")."""
     if configured is not None:
-        return configured
-    policy_type = info.get("policy") if isinstance(info, dict) else None
+        return configured, "flag"
+    info = info if isinstance(info, dict) else {}
+    policy_type = info.get("policy") or "unknown"
+    n, repeat = info.get("n_action_steps"), info.get("action_repeat")
+    if isinstance(n, int) and n > 0 and isinstance(repeat, int) and repeat > 0:
+        logging.info("Server policy '%s': executing %d of %d steps per query (n_action_steps %d x action_repeat %d;"
+                     " set --action_horizon to override)", policy_type, min(n * repeat, chunk_len), chunk_len, n,
+                     repeat)
+        return n * repeat, "server"
     horizon = chunk_len if policy_type == "act" else FALLBACK_ACTION_HORIZON
-    logging.info("Server policy '%s': executing %d of %d steps per query (set --action_horizon to override)",
-                 policy_type or "unknown", min(horizon, chunk_len), chunk_len)
-    return horizon
+    logging.warning("Server policy '%s' doesn't report n_action_steps and action_repeat: executing %d of %d steps "
+                    "per query (the old default; set --action_horizon to override)", policy_type,
+                    min(horizon, chunk_len), chunk_len)
+    return horizon, "fallback"
 
 
 class So100Adapter:
@@ -237,8 +248,9 @@ class EvalConfig:
     robot: RobotConfig | None = None
     policy_host: str = "0.0.0.0"
     policy_port: int = 5555
-    # Steps to execute per server query. None: the whole chunk for an ACT server, 16 for any other server.
-    # The loop runs at 30 Hz, so start serve_policy.py for the real arm without --action-repeat.
+    # Steps to execute per server query. None: n_action_steps x action_repeat as the server reports them
+    # (else the whole chunk for an ACT server, 16 for any other server). The loop runs at 30 Hz, so start
+    # serve_policy.py for the real arm without --action-repeat.
     action_horizon: int | None = None
     lang_instruction: str = "Grab markers and place into pen holder."
     play_sounds: bool = False
@@ -278,7 +290,7 @@ def eval(cfg: EvalConfig):
 
             actions = policy.get_action(obs)
             if action_horizon is None:
-                action_horizon = resolve_action_horizon(None, policy.last_info, len(actions))
+                action_horizon, _ = resolve_action_horizon(None, policy.last_info, len(actions))
 
             for i, action_dict in enumerate(actions[:action_horizon]):
                 tic = time.time()
