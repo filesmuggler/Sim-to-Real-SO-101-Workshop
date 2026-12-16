@@ -60,8 +60,9 @@ parser.add_argument(
     "--action_horizon",
     type=int,
     default=None,
-    help="Env steps to execute per server query. Default: 200 for an ACT server (its whole 100-frame chunk at "
-    "60 Hz with --action-repeat 2), 16 for any other server.",
+    help="Env steps to execute per server query. Default: the policy's n_action_steps x the server's "
+    "--action-repeat, as the server reports them (ACT 100 x 2 = 200, pi0.5 100, GR00T 80). A server that doesn't "
+    "report them gets 200 for ACT and 16 otherwise, with a warning.",
 )
 parser.add_argument(
     "--lang_instruction",
@@ -338,7 +339,11 @@ def main():
                 "args": vars(args_cli),
                 "resolved": {
                     "action_horizon": policy.action_horizon,
+                    "action_horizon_source": policy.action_horizon_source,
                     "server_policy_type": policy.server_policy_type,
+                    "server_n_action_steps": policy.server_chunk.get("n_action_steps"),
+                    "server_chunk_size": policy.server_chunk.get("chunk_size"),
+                    "server_action_repeat": policy.server_chunk.get("action_repeat"),
                     "episode_length_s": env_cfg.episode_length_s,
                     "env_step_dt": env.unwrapped.step_dt,
                     "record_fps": recorder.fps,

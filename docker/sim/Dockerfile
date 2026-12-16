@@ -64,7 +64,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # rerun-sdk requires numpy>=2 in its metadata but works fine with 1.26.0
 RUN $PYTHON -m pip install --no-deps "rerun-sdk>=0.24.0,<0.27.0"
-RUN $PYTHON -m pip install "pyzmq"
+# pyzmq + msgpack: the GR00T policy-server client (gr00t_client/server_client.py)
+RUN $PYTHON -m pip install "pyzmq" "msgpack"
 
 WORKDIR /workspace/Sim-to-Real-SO-101-Workshop
 

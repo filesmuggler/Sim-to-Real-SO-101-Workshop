@@ -33,8 +33,27 @@ the run.
    headless unless `--visualizer` is given. Use `/usr/local/bin/python` (the Isaac Lab wrapper): plain
    `python` fails with "Isaac Sim not found".
 
-`--action_horizon` (env steps executed per server query) defaults to the whole chunk for an ACT server
-(200 = 100 frames at 60 Hz) and 16 for any other server. See the lesson below.
+### Action horizon
+
+`--action_horizon` is the number of env steps executed per server query. A policy is trained to play
+`n_action_steps` of each chunk, and the server resamples each chunk by its `--action-repeat`, so by default the
+client executes **`n_action_steps` × `action_repeat`** steps. `serve_policy.py` reports both, with `chunk_size`,
+in the info of every reply. With LeRobot 0.6.1's defaults and `--action-repeat 2`:
+
+| Policy | `chunk_size` / `n_action_steps` | Action horizon (60 Hz env) |
+|---|---|---|
+| ACT | 100 / 100 | 200 |
+| π0.5 | 50 / 50 | 100 |
+| GR00T | 40 / 40 | 80 |
+
+A server that doesn't report them (`run_gr00t_server.py`, an older `serve_policy.py`) gets the old rule with a
+warning: 200 for an ACT server, 16 for any other. `--action_horizon` overrides all of this. The resolved
+horizon and where it came from (`action_horizon_source`: `server`, `flag` or `fallback`), plus what the server
+reported (`server_n_action_steps`, `server_chunk_size`, `server_action_repeat`), are in `meta/eval_runs.jsonl`
+under `resolved`, and on the card. `so101_eval.py` (the real arm) uses the same rule; its loop runs at the
+dataset's 30 Hz, so start its server without `--action-repeat` and it executes `n_action_steps`.
+
+Evals are only comparable if their action horizons match, or the card says why they differ. See the lesson below.
 
 ## What gets recorded
 
@@ -44,7 +63,7 @@ With `--repo_id` and `--repo_root`, every episode is saved, success or not, as a
 | File | Contents |
 |---|---|
 | `eval_results.jsonl` | One line per episode: success, terminated, truncated, env steps, duration, seed, instruction, model, action horizon, `eval_run`, and `layout` |
-| `eval_runs.jsonl` | One line per invocation: the exact command, every argument value, values resolved at run time (action horizon, server policy type, episode length, env step, recording stride), code version, package versions, GPU, first episode index |
+| `eval_runs.jsonl` | One line per invocation: the exact command, every argument value, values resolved at run time (action horizon and its source, server policy type and the `n_action_steps`, `chunk_size` and `action_repeat` it reported, episode length, env step, recording stride), code version, package versions, GPU, first episode index |
 | `eval_predictions/episode_<index>.npz` | Every chunk the server returned, whole (not only the executed part): `query_env_step` (Q,) and `chunks` (Q, T, 6), env rate, dataset units |
 
 `layout` is where the rack and vials were at the first policy query (env step 10, once the vials have
@@ -96,8 +115,14 @@ Each chunk starts with a slow approach and only grasps 40 to 50 frames in, so re
 kept postponing the grasp. Each new chunk also starts a few degrees off the previous one: the stutter.
 Check: re-run the policy on a stalled recorded frame and plot the whole chunk against the executed part
 (the trajectory plots of `eval_push.py` show exactly this).
-Fix: execute ACT's whole chunk (`n_action_steps`), now the default. On NoWalls-DR, seed 1984, the 80k
+Fix: execute the policy's whole `n_action_steps` (× the server's action repeat), now the default for every
+policy whose server reports them (see Action horizon above). On NoWalls-DR, seed 1984, the 80k
 checkpoint went from 0/10 stalled episodes to 1/5 successes with real grasp attempts.
+
+**`ModuleNotFoundError: No module named 'msgpack'` when `lerobot_eval.py` connects to the policy server.**
+Cause: the GR00T client (`gr00t_client/server_client.py`) packs its messages with msgpack, and the sim image
+installed only `pyzmq`. Fix: `docker/sim/Dockerfile` installs `msgpack` too; rebuild the image. In a running
+container: `docker exec teleop /opt/isaaclab-venv/bin/python -m pip install msgpack` (gone when it stops).
 
 **The eval stops writing episodes and never exits.**
 Cause: LeRobot's `save_episode()` encodes multi-camera videos in a `ProcessPoolExecutor`, which forks from
