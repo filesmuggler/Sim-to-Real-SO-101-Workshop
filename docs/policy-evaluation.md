@@ -70,6 +70,61 @@ achieved quotas and the skipped scenes. The card gets a Test results section: na
 by vials on the table and by instruction. Use the same config, `--num_episodes`, episode length and action
 horizon for every policy you compare.
 
+### Frozen eval scenes (`--scenes`)
+
+To compare checkpoints, every one of them must start from the same scenes, lighting included. A **scene
+manifest** freezes a set of closed-loop episodes once; `lerobot_eval.py --scenes <manifest>` replays exactly
+those episodes and checks each start against it.
+
+Write one per split, without a policy (a minute or two for 60 episodes):
+
+```bash
+docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12) \
+  -e PYTHONPATH=/workspace/Sim-to-Real-SO-101-Workshop/source \
+  -w /workspace/Sim-to-Real-SO-101-Workshop teleop \
+  /usr/local/bin/python source/sim_to_real_so101/scripts/make_scene_manifest.py \
+    --plan source/sim_to_real_so101/configs/datagen/act.yaml --split val --num_episodes 60
+```
+
+- `--split val` (default): scenes from the validation range, for choosing a checkpoint. `--split test`: the test
+  range, for the final result only. Never choose a checkpoint on a test manifest.
+- The episodes are planned like `--test_plan` (vial counts, task rows, targets, instructions). Per episode the
+  manifest stores the scene seed, that plan, and the **start state** read back from the scene after the
+  10-step warm-up: rack and vial poses and states, cap colours, joint positions, every light (HDRI file,
+  exposure, intensity, colour temperature, pose), every camera (pose, focal length), the robot colour and the
+  mat's yaw.
+- Its **fingerprint** records what turns a seed into a scene: the task, the reset events in order with their
+  parameters, the HDRI files (names and sizes), the physics step, code and package versions.
+- Default output: `outputs/scenes/<run_name>_<split><n>.json`. Keep it with the dataset, e.g.
+  `hf upload <user>/so101_vials_act_v1_val outputs/scenes/so101_vials_act_v1_val60.json
+  meta/scenes/so101_vials_act_v1_val60.json --repo-type dataset`, and evaluate every checkpoint with that file.
+
+Replay it with the usual eval command, `--scenes` in place of `--test_plan` and `--num_episodes`:
+
+```bash
+  bash -c "/usr/local/bin/python source/sim_to_real_so101/scripts/lerobot_eval.py \
+    --scenes outputs/scenes/so101_vials_act_v1_val60.json --episode_length_s 40 \
+    --policy_host 127.0.0.1 --policy_port 5555 \
+    --repo_id <user>/<eval dataset> --repo_root outputs/<run> --model_name <model>/<step> \
+    > outputs/<run>.log 2>&1"
+```
+
+- Each episode is reset from its seed with its vials in the rack, and its start state is compared with the
+  manifest before the policy acts. Tolerances: 5 mm and 5° for the layout (the vials settle in physics; the
+  heading of an upright vial isn't compared), 0.02 rad for joints, 1e-4 relative for lights, cameras and
+  colours. In practice a replay matches exactly.
+- **Any difference stops the eval with exit code 3** and lists the fields, e.g.
+  `lights./World/sky_light.texture: 'hospital_room_2_1k.exr' != 'climbing_gym_1k.exr'` after an HDRI was added
+  to `assets/hdri/` (the sky is picked by index from the sorted file list, so one more file changes most
+  scenes). Changes to a randomization range or to the order of the reset events show the same way. Fingerprint
+  differences are printed at the start (`[SCENES] since the manifest was written: ...`); the start states decide.
+- `--task` defaults to the manifest's task; `--num_episodes` and the instructions come from the manifest.
+- Recorded: each episode's `eval_results.jsonl` line gets the plan fields, `start` (its start state) and
+  `scene_manifest` (first 12 hex digits of the manifest's sha256); `eval_runs.jsonl` gets `scenes` (file, sha256,
+  split, dataset, first seed, any fingerprint drift); a copy of the manifest goes to
+  `meta/eval_scenes/<name>_<sha12>.json`. The card names the manifest and its hash, and the per-episode table
+  shows each episode's sky. Two evals with the same manifest hash started from the same scenes.
+
 ### Action horizon
 
 `--action_horizon` is the number of env steps executed per server query. A policy is trained to play
@@ -143,6 +198,21 @@ For datasets recorded before predictions were saved,
 plots then say "offline re-inference".
 
 ## Lessons learned
+
+**An eval that stopped on an error still exits with code 0.**
+Symptom: `raise SystemExit(...)` inside the simulation loop prints its message, but the shell sees exit code 0,
+so a script running evals for several checkpoints takes the run as finished.
+Cause: Kit shuts the app down on interpreter exit and the process ends with 0.
+Fix: stop cleanly (drop the open episode, let the recorder write the queued ones, close the env), then
+`os._exit(code)`. `--scenes` does this on a mismatch, with code 3.
+
+**The same scene seed gives a different sky.**
+Symptom: `[SCENES] episode 0 (scene 11002026) doesn't start as in <manifest>: ...
+lights./World/sky_light.texture: 'hospital_room_2_1k.exr' != 'climbing_gym_1k.exr'`.
+Cause: `randomize_sky_light` picks the HDRI by index from the sorted `*.exr` list; a file added to or removed
+from `assets/hdri/` shifts the pick for most seeds (the exposure, drawn first, stays the same).
+Fix: restore the folder, or write a new manifest and stop comparing with evals of the old one.
+
 
 **ACT reaches the object, then hovers and stutters next to it.**
 Symptom: in the visualizer, the action sits on the state after the approach; the gripper never closes;

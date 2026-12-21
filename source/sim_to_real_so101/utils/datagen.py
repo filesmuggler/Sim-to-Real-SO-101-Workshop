@@ -524,16 +524,19 @@ class TestPlan(Planner):
     """The closed-loop test episodes of a run config, in the training data's shares: vial counts from
     ``vials_on_table`` and task rows as the generator would split ``episodes`` of them (:func:`draw_quotas`).
 
-    Scenes come from the config's test seed range (``seed + seed_offsets["test"] + i``), one episode per scene, in
+    Scenes come from the config's test seed range (``seed + seed_offsets["test"] + i``), or with ``split="val"`` its
+    validation range (for choosing a checkpoint, never the test range), one episode per scene, in
     one env. :meth:`next_count` says how many vials the next scene should have on the table (the eval starts it
     with the other vials standing in the rack, see ``mdp.reset_vials_rack_random_layout``); :meth:`choose` picks
     the episode's task row and target vial from the scene, like the generator. A scene that can't serve the count
     or any open row (e.g. no unambiguous nearest vial) is skipped and the next seed is tried.
     """
 
-    def __init__(self, cfg: RunConfig, episodes: int, labeler: InstructionLabeler | None = None):
-        super().__init__(cfg, "test", labeler, quota=draw_quotas(cfg, episodes))
-        self.first_seed = cfg.seed + cfg.seed_offsets["test"]
+    def __init__(self, cfg: RunConfig, episodes: int, labeler: InstructionLabeler | None = None, split: str = "test"):
+        if split not in ("val", "test"):
+            raise ValueError(f"closed-loop episodes come from the val or test range, not {split!r}")
+        super().__init__(cfg, split, labeler, quota=draw_quotas(cfg, episodes))
+        self.first_seed = cfg.split_seed_offset(split)
         self.skipped: list[dict] = []  # {"scene_seed", "vials_on_table", "why"}
 
     def next_count(self) -> int | None:

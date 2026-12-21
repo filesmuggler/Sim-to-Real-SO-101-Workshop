@@ -245,20 +245,37 @@ def layout_table(res: list[dict]) -> list[str]:
     return out
 
 
+CLOSED_LOOP_SPLITS = {"test": "test", "val": "validation"}
+
+
+def _sky(r: dict) -> str:
+    """The episode's dome light (HDRI, exposure, colour temperature) from its recorded start state."""
+    lights = (r.get("start") or {}).get("lights") or {}
+    sky = next((v for v in lights.values() if v.get("texture")), None)
+    if sky is None:
+        return ""
+    ev, k = sky.get("exposure"), sky.get("color_temperature")
+    return " · ".join([sky["texture"], *([f"{ev:+.2f} EV"] if ev is not None else []),
+                       *([f"{k:.0f} K"] if k is not None else [])])
+
+
 def test_results(res: list[dict]) -> list[str]:
-    """Card section for a --test_plan eval: named / any vial rates, overall, by vials on the table and by task."""
-    test = [r for r in res if r.get("split") == "test"]
+    """Card section for a --test_plan / --scenes eval: named / any vial rates, overall, by vials on the table and by
+    task, and one row per episode."""
+    test = [r for r in res if r.get("split") in CLOSED_LOOP_SPLITS]
     if not test:
         return []
+    split = CLOSED_LOOP_SPLITS[test[0]["split"]]
 
     def rates(rows):
         n = len(rows)
         named, any_ = sum(r["success"] for r in rows), sum(r["success_any"] for r in rows)
         return f"{named}/{n} ({100 * named / n:.0f}%) | {any_}/{n} ({100 * any_ / n:.0f}%)"
 
-    out = ["### Test results", "",
-           "Closed-loop test of the dataset config's test scenes (`--test_plan`): each episode is its own scene from "
-           "the config's test seed range, with 3, 2 or 1 vials on the table (the others start standing in the rack) "
+    out = [f"### {split.capitalize()} results", "",
+           f"Closed-loop eval of the dataset config's {split} scenes (`--test_plan` or `--scenes`): each episode is its "
+           f"own scene from the config's {split} seed range, with 3, 2 or 1 vials on the table (the others start "
+           "standing in the rack) "
            "and an instruction from the config's task rows, in the training data's shares. **Named vial**: the vial "
            "the instruction names ended up standing in the rack (confirmed for 25 env steps). **Any vial**: some "
            "vial that started on the table did. Vials that started in the rack never count.", "",
@@ -271,11 +288,11 @@ def test_results(res: list[dict]) -> list[str]:
     for ins in sorted({r["instruction"] for r in test}):
         rows = [r for r in test if r["instruction"] == ins]
         out.append(f"| {ins} | {len(rows)} | {rates(rows)} |")
-    out += ["", "| Episode | Scene seed | Vials on the table | Target (cap, side) | First lifted | Placed | Named | Any |",
-            "|---|---|---|---|---|---|---|---|"]
+    out += ["", "| Episode | Scene seed | Vials on the table | Target (cap, side) | Sky | First lifted | Placed | Named "
+            "| Any |", "|---|---|---|---|---|---|---|---|---|"]
     out += [f"| {r['episode_index']} | {r['scene_seed']} | {r['vials_on_table']} | {r['target']} "
-            f"({r.get('target_cap')}, {r.get('target_side')}) | {r.get('first_lifted') or ''} | {r.get('placed') or ''} "
-            f"| {r['success']} | {r['success_any']} |" for r in test]
+            f"({r.get('target_cap')}, {r.get('target_side')}) | {_sky(r)} | {r.get('first_lifted') or ''} "
+            f"| {r.get('placed') or ''} | {r['success']} | {r['success_any']} |" for r in test]
     return out + [""]
 
 
@@ -285,10 +302,12 @@ def render_card(repo_id: str, root: Path, spec: dict, plots: list[Path], layout_
     n_ok = sum(r["success"] for r in res)
     s = [START, "## Evaluation run", ""]
     s += [spec.get("summary", "Policy evaluation recorded with `lerobot_eval.py`: every episode, success or not."), ""]
-    if any(r.get("split") == "test" for r in res):
+    closed = [r["split"] for r in res if r.get("split") in CLOSED_LOOP_SPLITS]
+    if closed:
         n_any = sum(r.get("success_any", False) for r in res)
-        s += [f"**Result: the named vial in the rack in {n_ok}/{len(res)} test episodes; any vial in {n_any}/{len(res)}"
-              f"** (see Test results).", ""]
+        split = CLOSED_LOOP_SPLITS[closed[0]]
+        s += [f"**Result: the named vial in the rack in {n_ok}/{len(res)} {split} episodes; any vial in "
+              f"{n_any}/{len(res)}** (see {split.capitalize()} results).", ""]
     else:
         s += [f"**Result: {n_ok}/{len(res)} episodes flagged successful** by the env's success termination.", ""]
     if spec.get("result_notes"):
@@ -300,7 +319,19 @@ def render_card(repo_id: str, root: Path, spec: dict, plots: list[Path], layout_
         s += [f"**Test scenes: scene seeds from {p['first_scene_seed']}**, the test range of `{p['dataset']}` "
               f"(config `{p['config']}`, never used for demos); each episode's seed is in its row below. Quotas: "
               f"{p['row_quota']}, by vials on the table {p['count_quota']}.", ""]
-    if seeds and not plans:
+    manifests = [r["scenes"] for r in runs if r.get("scenes")]
+    for m in {m["sha256"]: m for m in manifests}.values():
+        s += [f"**Scenes: manifest `{m['file']}`** (sha256 `{m['sha256']}`, in `meta/eval_scenes/`): {m['episodes']} "
+              f"{CLOSED_LOOP_SPLITS.get(m['split'], m['split'])} episodes from scene seed {m['first_scene_seed']} of "
+              f"`{m['dataset']}`, written {m['created_utc']} at code version `{m.get('code_version')}`. Every episode "
+              "was reset from its seed and its start (rack and vial poses, lights, cameras, colours, joints) checked "
+              "against the manifest before the policy ran; evals with the same manifest hash start from the same "
+              "scenes.", ""]
+        drift = [d for r in runs if r.get("scenes", {}).get("sha256") == m["sha256"] for d in r["scenes"].get("drift", [])]
+        if drift:
+            s += ["Changed since the manifest was written (the start states still matched): "
+                  + "; ".join(sorted(set(drift))) + ".", ""]
+    if seeds and not plans and not manifests:
         s += [f"**Isaac Lab env seed: {', '.join(map(str, seeds))}** (`--seed`: sets `env_cfg.seed` and seeds Python, "
               "NumPy and Torch before the env is created; the episodes are consecutive resets of that seeded env, "
               "so domain randomization and the start layouts below follow from it).", ""]

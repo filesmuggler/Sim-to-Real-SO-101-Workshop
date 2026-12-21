@@ -15,7 +15,7 @@ MLOps (MLflow, S3, the GPU instance) live in the sibling repo `merry-n-pippin-tr
 | Scripted demos, multi-env, IK | `scripts/ik_pick_place_agent.py`, `utils/vial_pick_place.py`, `utils/so101_kinematics.py`, `utils/multi_env_render.py` | `docs/ik-pick-place.md` |
 | Balanced dataset generation from a task config, its checks, page and push | `scripts/generate_dataset.py`, `utils/datagen.py`, `utils/datagen_checks.py`, `scripts/datagen_push.py`, `scripts/datagen_page.py`, `configs/datagen/` | `docs/dataset-generation.md` |
 | Recording datasets, relabeling, pushing to the Hub | `utils/lerobot_recorder.py`, `scripts/lerobot_agent.py`, `scripts/lerobot_push_dataset.py`, `scripts/relabel_dataset.py`, `utils/vial_instructions.py` | `docs/recording-and-upload.md` |
-| Policy eval in sim, eval datasets and cards | `scripts/lerobot_eval.py`, `utils/eval_scene.py`, `scripts/eval_push.py`, `scripts/eval_predictions_offline.py`, `gr00t_client/` | `docs/policy-evaluation.md` |
+| Policy eval in sim, frozen eval scenes, eval datasets and cards | `scripts/lerobot_eval.py`, `utils/test_episodes.py`, `scripts/make_scene_manifest.py`, `utils/scene_manifest.py`, `utils/eval_scene.py`, `scripts/eval_push.py`, `scripts/eval_predictions_offline.py`, `gr00t_client/` | `docs/policy-evaluation.md` |
 | Real robot: calibration, control, eval rollout | `docker/real/scripts/` | `docker/README.md` |
 
 Paths in the Code column are relative to `source/sim_to_real_so101/` unless they start with `docker/`.
@@ -44,7 +44,8 @@ Paths in the Code column are relative to `source/sim_to_real_so101/` unless they
   - results
 
   An eval is only comparable with another if task, seed, episode count, episode length and action horizon
-  match, or the card says why they differ.
+  match, or the card says why they differ. Checkpoints of a generated dataset are compared on one frozen
+  validation scene manifest (`--scenes`); the same manifest hash means the same starting scenes and lighting.
 - **Check successes.** A vial can spawn in the rack and trigger a false success. Before counting a success,
   check the episode's `layout` for `in_rack` and watch the video.
 - **Never mix test with validation or train.** Splits are separated by scene-seed range: train `seed + i`,
