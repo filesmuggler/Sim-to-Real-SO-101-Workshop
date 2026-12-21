@@ -322,17 +322,21 @@ class GR00TRemotePolicy:
         self._port = port
         # None = pick from the server's first reply, see _resolve_action_horizon()
         self._action_horizon = action_horizon
+        self._action_horizon_source = "flag" if action_horizon is not None else None
         self._server_policy_type = None  # e.g. "act", from the server's first reply (None if it doesn't say)
+        self._server_chunk = {}  # n_action_steps, chunk_size, action_repeat as the server reports them
         self.new_chunk = None  # whole chunk (T, 6) of the last server query, real-robot units; see pop_new_chunk()
         self._lang_instruction = lang_instruction
         self._action_queue: deque = deque()
         self._client = None
 
-    # Env steps executed per query when --action_horizon is not given. ACT is trained to play its whole chunk
-    # (n_action_steps=100 frames = 200 steps of the 60 Hz env with the server's --action-repeat 2). Re-planning
-    # after only a few frames keeps restarting the slow first part of each chunk, and the arm hovers next to the
-    # vial without ever grasping it.
-    DEFAULT_ACTION_HORIZON = {"act": 200}
+    # Env steps executed per query when --action_horizon is not given: the policy's n_action_steps times the
+    # server's action_repeat, both from the server's reply (serve_policy.py reports them). A policy is trained to
+    # play n_action_steps of each chunk: ACT 100 frames = 200 steps of the 60 Hz env with --action-repeat 2,
+    # pi0.5 50 -> 100, GR00T 40 -> 80. Re-planning after only a few frames keeps restarting the slow first part of
+    # each chunk, and the arm hovers next to the vial without ever grasping it.
+    # Servers that don't report them (run_gr00t_server.py, older serve_policy.py) get the old rule, with a warning.
+    LEGACY_ACTION_HORIZON = {"act": 200}
     FALLBACK_ACTION_HORIZON = 16
 
     @property
@@ -340,18 +344,45 @@ class GR00TRemotePolicy:
         return self._action_horizon
 
     @property
+    def action_horizon_source(self) -> str | None:
+        """Where the action horizon came from: "flag" (--action_horizon), "server" or "fallback"."""
+        return self._action_horizon_source
+
+    @property
     def server_policy_type(self) -> str | None:
         return self._server_policy_type
 
+    @property
+    def server_chunk(self) -> dict:
+        """n_action_steps, chunk_size and action_repeat as the server reported them (None if it didn't)."""
+        return self._server_chunk
+
+    @classmethod
+    def horizon_from_server(cls, info) -> tuple[int, str]:
+        """(env steps per query, source) for a server reply's info dict: n_action_steps x action_repeat if the
+        server reports both, else the legacy per-policy table, else FALLBACK_ACTION_HORIZON."""
+        info = info if isinstance(info, dict) else {}
+        n, repeat = info.get("n_action_steps"), info.get("action_repeat")
+        if isinstance(n, int) and n > 0 and isinstance(repeat, int) and repeat > 0:
+            return n * repeat, "server"
+        return cls.LEGACY_ACTION_HORIZON.get(info.get("policy"), cls.FALLBACK_ACTION_HORIZON), "fallback"
+
     def _resolve_action_horizon(self, info: dict) -> None:
-        policy_type = info.get("policy") if isinstance(info, dict) else None
-        if self._server_policy_type is None:
-            self._server_policy_type = policy_type
+        info = info if isinstance(info, dict) else {}
+        if not self._server_chunk:  # first reply
+            self._server_policy_type = info.get("policy")
+            self._server_chunk = {k: info.get(k) for k in ("n_action_steps", "chunk_size", "action_repeat")}
         if self._action_horizon is not None:
             return
-        self._action_horizon = self.DEFAULT_ACTION_HORIZON.get(policy_type, self.FALLBACK_ACTION_HORIZON)
-        print(f"[INFO]: Server policy '{policy_type or 'unknown'}': executing {self._action_horizon} env steps per "
-              f"query (set --action_horizon to override)")
+        self._action_horizon, self._action_horizon_source = self.horizon_from_server(info)
+        policy = self._server_policy_type or "unknown"
+        if self._action_horizon_source == "server":
+            print(f"[INFO]: Server policy '{policy}': executing {self._action_horizon} env steps per query "
+                  f"(n_action_steps {info['n_action_steps']} x action_repeat {info['action_repeat']}; set "
+                  f"--action_horizon to override)")
+        else:
+            print(f"[WARNING]: Server policy '{policy}' doesn't report n_action_steps and action_repeat: executing "
+                  f"{self._action_horizon} env steps per query (the old default; set --action_horizon to override)")
 
     def connect(self):
         """Connect to the GR00T policy server."""
