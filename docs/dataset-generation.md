@@ -151,12 +151,24 @@ Both cards get an "How this dataset was generated" section and link to each othe
 
 - the splits and seed ranges;
 - the episodes per instruction and per vial count;
+- the episodes per vials on the table / in the rack at their start (3/0, 2/1, 1/2: every scene has all 3 vials),
+  and how the rack vials got there: placed by an earlier pick in the scene, or spawned in a slot at reset;
 - the share of episodes with a retry;
 - the checks;
 - the full run config;
 - the recording commands and code version;
 - a chart of the start layouts in the robot frame (`plots/layouts.png`);
 - a chart of episodes per task (`plots/tasks.png`).
+
+To update only the cards of datasets that are already pushed (after a change to the card), `--card_only` renders
+them from `meta/` alone and replaces the section in `README.md` and `meta/datagen_card.md`. `meta/` can come from
+the Hub when the local folders aren't at hand:
+
+```bash
+hf download <user>/<run> --repo-type dataset --include "meta/*" --local-dir /tmp/cards/<run>
+hf download <user>/<run>_val --repo-type dataset --include "meta/*" --local-dir /tmp/cards/<run>_val
+python source/sim_to_real_so101/scripts/datagen_push.py --root /tmp/cards/<run> --card_only
+```
 
 ## The page
 

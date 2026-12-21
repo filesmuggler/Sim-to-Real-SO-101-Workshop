@@ -83,6 +83,32 @@ def _table(header, rows) -> list[str]:
            ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
 
 
+def scene_start_table(rows: list[dict]) -> list[str]:
+    """Episodes by vials on the table / in the rack at their start, per split, and how the rack vials got there:
+    placed by an earlier pick in the same scene (``pick_index`` of them) or spawned standing in a slot at reset."""
+    combos, splits, spawned_ks = {}, [], set()
+    for r in rows:
+        states = [v["state"] for v in r["layout_start"]["vials"]]
+        rack = states.count("in_rack")
+        d = combos.setdefault((len(states) - rack, rack), {})
+        sp = r.get("split") or (r.get("request") or {}).get("split")
+        if sp not in splits:
+            splits.append(sp)
+        d[sp] = d.get(sp, 0) + 1
+        if rack:
+            k = rack - int(r.get("pick_index") or 0)  # rack vials that were spawned there
+            spawned_ks.add(k)
+            d[("spawned", k)] = d.get(("spawned", k), 0) + 1
+    names = {"train": "train", "val": "validation"}
+    ks = sorted(spawned_ks)
+    how = {0: "Rack vials all placed by earlier picks", 1: "One spawned in the rack at reset",
+           2: "Two spawned in the rack at reset"}
+    header = ["On the table", "In the rack"] + [names.get(sp, sp) for sp in splits] + [how.get(k, f"{k} spawned") for k in ks]
+    body = [[table, rack] + [d.get(sp, 0) for sp in splits] + [d.get(("spawned", k), 0) if rack else "–" for k in ks]
+            for (table, rack), d in sorted(combos.items(), reverse=True)]
+    return _table(header, body)
+
+
 def render_card(root: Path, which: str) -> str:
     meta = root / "meta"
     split = json.load(open(meta / "datagen_split.json"))
@@ -125,6 +151,12 @@ def render_card(root: Path, which: str) -> str:
     counts = sorted({(r.get("request") or {}).get("vials_on_table") for r in rows}, key=str)
     out += ["By vials on the table when the episode starts: " + ", ".join(
         f"{c}: {sum((r.get('request') or {}).get('vials_on_table') == c for r in rows)}" for c in counts), ""]
+    out += ["### Vials on the table and in the rack", "",
+            "Every scene has all 3 vials. The ones not on the table stand in the rack when the episode starts: "
+            "placed there by an earlier pick in the same scene (with the arm home in between), or spawned standing "
+            "in a slot when the scene was reset (the domain-randomized reset does that in about 1 scene in 3). "
+            "From `layout_start` and `pick_index` in `meta/scene_labels.jsonl`; episodes per row.", ""] + scene_start_table(rows) + [""]
+
     retried = sum((r.get("attempts") or 1) > 1 for r in rows)
     out += [f"Episodes with a retry: {retried} of {len(rows)} ({100 * retried / max(len(rows), 1):.0f}%).", ""]
     if checks:
@@ -169,6 +201,9 @@ def main():
     ap.add_argument("--private", action="store_true")
     ap.add_argument("--repo_id", default=None, help="Push the training dataset here instead (e.g. a test run)")
     ap.add_argument("--val_repo_id", default=None, help="Default with --repo_id: <repo_id>_val")
+    ap.add_argument("--card_only", action="store_true",
+                    help="Update only the cards (README.md and meta/datagen_card.md) of both pushed datasets. The "
+                         "folders need only meta/ (e.g. downloaded from the Hub); no data or plots are pushed")
     args = ap.parse_args()
     val_root = args.val_root or args.root.with_name(args.root.name + "_val")
     if args.repo_id:  # record the new names in both datasets, so the cards link to each other
@@ -182,12 +217,25 @@ def main():
     title = args.root.name
     for which, root in (("training", args.root), ("validation", val_root)):
         plots = root / "plots"
-        plots.mkdir(exist_ok=True)
-        plot_layouts(all_rows, plots, title)
-        plot_tasks(all_rows, plots, title)
+        if not args.card_only:
+            plots.mkdir(exist_ok=True)
+            plot_layouts(all_rows, plots, title)
+            plot_tasks(all_rows, plots, title)
         section = render_card(root, which)
         (root / "meta" / "datagen_card.md").write_text(section)
-        print(f"[PUSH] {which}: card section in {root / 'meta' / 'datagen_card.md'}, plots in {plots}")
+        print(f"[PUSH] {which}: card section in {root / 'meta' / 'datagen_card.md'}"
+              + ("" if args.card_only else f", plots in {plots}"))
+    if args.card_only:
+        from huggingface_hub import HfApi
+
+        for which, root in (("training", args.root), ("validation", val_root)):
+            split = json.load(open(root / "meta" / "datagen_split.json"))
+            repo_id = split["training_repo_id"] if which == "training" else split["val_repo_id"]
+            update_card(repo_id, (root / "meta" / "datagen_card.md").read_text())
+            HfApi().upload_file(path_or_fileobj=root / "meta" / "datagen_card.md", path_in_repo="meta/datagen_card.md",
+                                repo_id=repo_id, repo_type="dataset", commit_message="meta: card section")
+            print(f"[PUSH] {which}: card updated, https://huggingface.co/datasets/{repo_id}")
+        return
     if args.push:
         if not checks["ok"]:
             raise SystemExit("[PUSH] refusing to push: meta/datagen_checks.json has failed checks")
