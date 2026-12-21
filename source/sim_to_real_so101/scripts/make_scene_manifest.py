@@ -22,9 +22,14 @@ parser.add_argument("--plan", required=True, help="Dataset config (configs/datag
 parser.add_argument("--split", choices=["val", "test"], default="val",
                     help="Scene seed range: val chooses checkpoints, test is only for the final result. Default val.")
 parser.add_argument("--num_episodes", type=int, required=True, help="Episodes in the manifest.")
+parser.add_argument("--first_scene", type=int, default=0,
+                    help="Scene number in the split's seed range to start from (seed = config seed + split offset + "
+                    "this). Default 0. For val, set it past the scenes the validation demos used (largest "
+                    "scene_seed in the val dataset's labels, minus the range start, plus 1) so the scenes are new.")
 parser.add_argument("--task", default=None, help="Env to run. Default: the config's task_env + '-Eval'.")
 parser.add_argument("--out", default=None,
-                    help="Manifest path. Default: outputs/scenes/<run_name>_<split><num_episodes>.json")
+                    help="Manifest path. Default: outputs/scenes/<run_name>_<split><num_episodes>.json, with "
+                    "_from<first_scene> before .json when --first_scene isn't 0")
 parser.add_argument("--disable_fabric", action="store_true", default=False)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -44,11 +49,12 @@ from sim_to_real_so101.utils.test_episodes import TestEpisodes, configure_env_cf
 def main():
     cfg = RunConfig.load(args_cli.plan)
     task = args_cli.task or f"{cfg.task_env}-Eval"
-    out = Path(args_cli.out or f"outputs/scenes/{cfg.run_name}_{args_cli.split}{args_cli.num_episodes}.json")
+    from_ = f"_from{args_cli.first_scene}" if args_cli.first_scene else ""
+    out = Path(args_cli.out or f"outputs/scenes/{cfg.run_name}_{args_cli.split}{args_cli.num_episodes}{from_}.json")
     env_cfg = parse_env_cfg(task, device=args_cli.device, num_envs=1, use_fabric=not args_cli.disable_fabric)
     configure_env_cfg(env_cfg)
     env = gym.make(task, cfg=env_cfg)
-    tests = TestEpisodes(env, cfg, args_cli.num_episodes, split=args_cli.split)
+    tests = TestEpisodes(env, cfg, args_cli.num_episodes, split=args_cli.split, first_scene=args_cli.first_scene)
     print(f"[SCENES] {tests.total} {args_cli.split} episodes of {cfg.run_name}, scene seeds from {tests.first_seed}, "
           f"quotas {tests.plan.row_quota}, by vials on the table {tests.plan.count_quota}", flush=True)
 
@@ -75,6 +81,7 @@ def main():
         "split": args_cli.split,
         "config": {"path": args_cli.plan, "text": Path(args_cli.plan).read_text(), "run_name": cfg.run_name,
                    "dataset": cfg.repo_id if args_cli.split == "test" else cfg.val_repo_id},
+        "first_scene": args_cli.first_scene,
         "first_scene_seed": tests.first_seed,
         "row_quota": tests.plan.row_quota,
         "count_quota": tests.plan.count_quota,

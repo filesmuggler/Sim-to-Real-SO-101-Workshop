@@ -530,13 +530,20 @@ class TestPlan(Planner):
     with the other vials standing in the rack, see ``mdp.reset_vials_rack_random_layout``); :meth:`choose` picks
     the episode's task row and target vial from the scene, like the generator. A scene that can't serve the count
     or any open row (e.g. no unambiguous nearest vial) is skipped and the next seed is tried.
+
+    ``first_scene`` starts at scene number ``first_scene`` of the range instead of 0, e.g. past the scenes the
+    validation demos were recorded from, so closed-loop scenes are new layouts.
     """
 
-    def __init__(self, cfg: RunConfig, episodes: int, labeler: InstructionLabeler | None = None, split: str = "test"):
+    def __init__(self, cfg: RunConfig, episodes: int, labeler: InstructionLabeler | None = None, split: str = "test",
+                 first_scene: int = 0):
         if split not in ("val", "test"):
             raise ValueError(f"closed-loop episodes come from the val or test range, not {split!r}")
+        if not 0 <= first_scene < 1_000_000:  # a split's seed range is 1,000,000 scenes (see check_seeds)
+            raise ValueError(f"first_scene must be in 0..999999, not {first_scene}")
         super().__init__(cfg, split, labeler, quota=draw_quotas(cfg, episodes))
-        self.first_seed = cfg.split_seed_offset(split)
+        self.first_scene = first_scene
+        self.first_seed = cfg.split_seed_offset(split) + first_scene
         self.skipped: list[dict] = []  # {"scene_seed", "vials_on_table", "why"}
 
     def next_count(self) -> int | None:

@@ -86,6 +86,11 @@ docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12
     --plan source/sim_to_real_so101/configs/datagen/act.yaml --split val --num_episodes 60
 ```
 
+- `--first_scene N` starts at scene number N of the split's range (seed = config seed + split offset + N)
+  instead of 0. The validation demos were recorded from the start of the val range, so a val manifest from 0
+  replays their scenes. For new layouts, set N past them: the largest `scene_seed` in the val dataset's
+  `meta/scene_labels.jsonl`, minus `seed + seed_offsets.val`, plus 1. The manifest records `first_scene`, and
+  the default file name gets `_from<N>`. The test range has no demos, so `--split test` needs no offset.
 - `--split val` (default): scenes from the validation range, for choosing a checkpoint. `--split test`: the test
   range, for the final result only. Never choose a checkpoint on a test manifest.
 - The episodes are planned like `--test_plan` (vial counts, task rows, targets, instructions). Per episode the
