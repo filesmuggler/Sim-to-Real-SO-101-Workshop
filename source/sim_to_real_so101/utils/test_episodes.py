@@ -102,7 +102,9 @@ class TestEpisodes:
             self.cur = {k: ep[k] for k in self.PLAN_FIELDS}
             self.cur["scene_manifest"] = self.manifest["_sha256"][:12]
         else:
-            choice = self.plan.choose(self.ctrl, c)
+            unseated = scene_manifest.unseated_rack_vials(start)
+            choice = (f"rack vial not seated ({', '.join(unseated)} above seated)" if unseated
+                      else self.plan.choose(self.ctrl, c))
             if isinstance(choice, str):
                 self.plan.skipped.append({"scene_seed": seed, "vials_on_table": c, "why": choice})
                 print(f"[TEST] scene {seed} skipped: {choice}", flush=True)

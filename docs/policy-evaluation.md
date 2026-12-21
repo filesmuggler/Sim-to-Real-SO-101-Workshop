@@ -93,6 +93,9 @@ docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12
   the default file name gets `_from<N>`. The test range has no demos, so `--split test` needs no offset.
 - `--split val` (default): scenes from the validation range, for choosing a checkpoint. `--split test`: the test
   range, for the final result only. Never choose a checkpoint on a test manifest.
+- A scene whose rack vials aren't all seated after the warm-up is skipped (`rack vial not seated` in
+  `skipped_scenes`), like `--test_plan` does. Seated means the vial's centre is within 3 mm of 0.0568 m above
+  the rack's root (`SEATED_DZ_M` in `utils/scene_manifest.py`).
 - The episodes are planned like `--test_plan` (vial counts, task rows, targets, instructions). Per episode the
   manifest stores the scene seed, that plan, and the **start state** read back from the scene after the
   10-step warm-up: rack and vial poses and states, cap colours, joint positions, every light (HDRI file,
@@ -217,6 +220,15 @@ lights./World/sky_light.texture: 'hospital_room_2_1k.exr' != 'climbing_gym_1k.ex
 Cause: `randomize_sky_light` picks the HDRI by index from the sorted `*.exr` list; a file added to or removed
 from `assets/hdri/` shifts the pick for most seeds (the exposure, drawn first, stays the same).
 Fix: restore the folder, or write a new manifest and stop comparing with evals of the old one.
+
+**A frozen scene with a vial resting on the rack doesn't replay.**
+Symptom: `[SCENES] episode 362 (scene 12002619) doesn't start as in test450.json: 2 difference(s), the eval would
+not be comparable: layout.vials.2.xy.1: 0.0832 != 0.1047  layout.vials.2.z: 0.1436 != 0.1648`.
+Cause: the eval reset puts k vials into k random slots; now and then one settles on the rim or on another vial
+instead of in its slot. It still counts as `in_rack`, but where it comes to rest varies between runs, and it can
+fall into the free slot during the trial. All training starts have their rack vials seated.
+Fix: `--test_plan` and `make_scene_manifest.py` skip such scenes (`rack vial not seated`). Manifests written
+before this can contain them: write them again.
 
 
 **ACT reaches the object, then hovers and stutters next to it.**

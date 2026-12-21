@@ -38,6 +38,12 @@ YAW_TOL_DEG = 5.0
 JOINT_TOL_RAD = 0.02
 VALUE_TOL = 1e-4  # lights, cameras, colours: relative, at least this absolute
 
+# A vial seated in a rack slot has its centre this far above the rack's root (0.0568-0.0569 m in all 720
+# training and validation starts of so101_vials_act_v1). One that rests on the rim or on another vial sits
+# higher, can fall during the trial, and doesn't replay the same, so closed-loop scenes with one are skipped.
+SEATED_DZ_M = 0.0568
+SEATED_TOL_M = 0.003
+
 ROBOT_SHADER = "/Looks/material_a_3d_printed/Shader"  # as mdp.resets.randomize_robot_color
 
 
@@ -79,6 +85,14 @@ def _roots(stage, env_id: int):
     for p in (world.GetChildren() if world.IsValid() else []):
         if p.GetName() != "envs":
             yield None, p
+
+
+def unseated_rack_vials(start: dict) -> list[str]:
+    """Vials that count as in the rack but aren't seated in a slot, as 'name +dz m' (empty if all are seated)."""
+    layout = start["layout"]
+    rack_z = layout["rack"]["z"]
+    return [f"{v['name']} {v['z'] - rack_z - SEATED_DZ_M:+.3f} m" for v in layout["vials"]
+            if v["state"] == "in_rack" and v["z"] - rack_z > SEATED_DZ_M + SEATED_TOL_M]
 
 
 def start_state(env, env_id: int = 0) -> dict:
