@@ -52,7 +52,7 @@ def validate(repo_id: str, root: Path):
             assert all(item[k].ndim == 3 for k in meta.video_keys), f"bad frame {i}"
     res = read_jsonl(root / "meta" / "eval_results.jsonl")
     assert len(res) == meta.total_episodes, f"eval_results.jsonl has {len(res)} lines, {meta.total_episodes} episodes"
-    print(f"  frames decode; eval_results.jsonl: {sum(r['success'] for r in res)}/{len(res)} flagged success")
+    print(f"  frames decode; eval_results.jsonl: {sum(r['success'] is True for r in res)}/{len(res)} flagged success")
     return ds
 
 
@@ -123,6 +123,8 @@ def plot_episodes(root: Path, repo_id: str, out_dir: Path) -> list[Path]:
         axes[-1].set_xlabel("time (s)")
         axes[0].legend(loc="upper right", fontsize=8, ncol=5)
         outcome = "SUCCESS" if res.get("success") else "no success"
+        if "success" in res and res["success"] is None:  # a control trial: no named vial
+            outcome = f"control trial, placed {res.get('placed') or 'nothing'}"
         fig.suptitle(f"{repo_id}  -  episode {e}: {outcome} after {res.get('duration_s', len(t) / fps)} s  -  "
                      f"action_horizon = {horizon} env steps\n{pred_desc}", fontsize=11)
         fig.tight_layout(rect=(0, 0, 1, 0.97))
@@ -267,10 +269,12 @@ def test_results(res: list[dict]) -> list[str]:
         return []
     split = CLOSED_LOOP_SPLITS[test[0]["split"]]
 
-    def rates(rows):
-        n = len(rows)
-        named, any_ = sum(r["success"] for r in rows), sum(r["success_any"] for r in rows)
-        return f"{named}/{n} ({100 * named / n:.0f}%) | {any_}/{n} ({100 * any_ / n:.0f}%)"
+    def rates(rows):  # named-vial success counts only trials that name a vial (controls may not)
+        n, any_ = len(rows), sum(r["success_any"] for r in rows)
+        with_target = [r for r in rows if r["success"] is not None]
+        nt, named = len(with_target), sum(r["success"] for r in with_target)
+        named_txt = f"{named}/{nt} ({100 * named / nt:.0f}%)" if nt else "–"
+        return f"{named_txt} | {any_}/{n} ({100 * any_ / n:.0f}%)"
 
     out = [f"### {split.capitalize()} results", "",
            f"Closed-loop eval of the dataset config's {split} scenes (`--test_plan` or `--scenes`): each episode is its "
@@ -288,26 +292,41 @@ def test_results(res: list[dict]) -> list[str]:
     for ins in sorted({r["instruction"] for r in test}):
         rows = [r for r in test if r["instruction"] == ins]
         out.append(f"| {ins} | {len(rows)} | {rates(rows)} |")
-    out += ["", "| Episode | Scene seed | Vials on the table | Target (cap, side) | Sky | First lifted | Placed | Named "
-            "| Any |", "|---|---|---|---|---|---|---|---|---|"]
-    out += [f"| {r['episode_index']} | {r['scene_seed']} | {r['vials_on_table']} | {r['target']} "
-            f"({r.get('target_cap')}, {r.get('target_side')}) | {_sky(r)} | {r.get('first_lifted') or ''} "
-            f"| {r.get('placed') or ''} | {r['success']} | {r['success_any']} |" for r in test]
-    return out + [""]
+    out += ["", "| Episode | Scene seed | Vials on the table | Instruction | Target (cap, side) | Sky | First lifted | "
+            "Placed | Named | Any |", "|---|---|---|---|---|---|---|---|---|---|"]
+    out += [f"| {r['episode_index']} | {r['scene_seed']} | {r['vials_on_table']} | \"{r.get('instruction')}\" | "
+            + (f"{r['target']} ({r.get('target_cap')}, {r.get('target_side')})" if r.get("target") else "–")
+            + f" | {_sky(r)} | {r.get('first_lifted') or ''} | {r.get('placed') or ''} "
+            f"| {'–' if r['success'] is None else r['success']} | {r['success_any']} |" for r in test]
+    return out + [""] + language_results(res)
+
+
+def language_results(res: list[dict]) -> list[str]:
+    """Card section of a language-grounding eval (lerobot_eval.py --scenes <--language manifest>)."""
+    if not any(r.get("language") for r in res):
+        return []
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # source/, for the package's pure-Python modules
+    from sim_to_real_so101.utils.language_metrics import card_section, summarize
+
+    return card_section(summarize(res))
 
 
 def render_card(repo_id: str, root: Path, spec: dict, plots: list[Path], layout_plot: Path | None = None) -> str:
     res = read_jsonl(root / "meta" / "eval_results.jsonl")
     runs = read_jsonl(root / "meta" / "eval_runs.jsonl")
-    n_ok = sum(r["success"] for r in res)
+    n_ok = sum(r["success"] is True for r in res)
     s = [START, "## Evaluation run", ""]
     s += [spec.get("summary", "Policy evaluation recorded with `lerobot_eval.py`: every episode, success or not."), ""]
     closed = [r["split"] for r in res if r.get("split") in CLOSED_LOOP_SPLITS]
     if closed:
         n_any = sum(r.get("success_any", False) for r in res)
         split = CLOSED_LOOP_SPLITS[closed[0]]
-        s += [f"**Result: the named vial in the rack in {n_ok}/{len(res)} {split} episodes; any vial in "
-              f"{n_any}/{len(res)}** (see {split.capitalize()} results).", ""]
+        n_named = sum(r.get("success") is not None for r in res)  # control trials without a target don't count
+        s += [f"**Result: the named vial in the rack in {n_ok}/{n_named} {split} episodes that name one; any vial "
+              f"in {n_any}/{len(res)}** (see {split.capitalize()} results"
+              + (" and Language grounding" if any(r.get("language") for r in res) else "") + ").", ""]
     else:
         s += [f"**Result: {n_ok}/{len(res)} episodes flagged successful** by the env's success termination.", ""]
     if spec.get("result_notes"):
@@ -326,7 +345,9 @@ def render_card(repo_id: str, root: Path, spec: dict, plots: list[Path], layout_
               f"`{m['dataset']}`, written {m['created_utc']} at code version `{m.get('code_version')}`. Every episode "
               "was reset from its seed and its start (rack and vial poses, lights, cameras, colours, joints) checked "
               "against the manifest before the policy ran; evals with the same manifest hash start from the same "
-              "scenes.", ""]
+              "scenes." + "".join(f" Run `{r['eval_run']}` played every episode {r['args']['repeats']} times "
+                                  "(`--repeats`)." for r in runs if r.get("scenes", {}).get("sha256") == m["sha256"]
+                                  and r.get("args", {}).get("repeats", 1) > 1), ""]
         drift = [d for r in runs if r.get("scenes", {}).get("sha256") == m["sha256"] for d in r["scenes"].get("drift", [])]
         if drift:
             s += ["Changed since the manifest was written (the start states still matched): "
