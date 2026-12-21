@@ -296,40 +296,48 @@ def _largest_remainder(total: int, weights: dict) -> dict:
     return out
 
 
-def quotas(cfg: RunConfig) -> dict:
-    """Exact episode counts per split: {"val"|"train": {"rows": {id: n}, "counts": {vials: n}}, ...}.
+def draw_quotas(cfg: RunConfig, total: int) -> dict:
+    """``total`` episodes split by vials on the table and task row: {"rows": {id: n}, "counts": {vials: n}}.
 
     ``counts``: episodes by vials on the table, from ``vials_on_table``. Rows are grouped by the vial counts they
     can serve (``put_only``: 1; the others: 2 and 3, the third-from rows only 3); each group splits the episodes of
     its counts by the rows' ``weight``. The planner then steers which count each row's episodes come from.
-    Validation quotas come first, from ``val_episodes``; training is ``episodes / val_episodes`` times each, so
-    every task's validation share is exactly ``validation_fraction`` (with an integer ratio; otherwise training
-    is drawn the same way from ``episodes`` and the per-task split is approximate).
+    """
+    counts = _largest_remainder(total, cfg.vials_on_table)
+    groups = {}  # frozenset of counts a row serves -> {row: weight}
+    for t in cfg.tasks:
+        serves = frozenset(MATRIX[t["id"]]["vials_on_table"]) & set(counts)
+        groups.setdefault(serves, {})[t["id"]] = float(t.get("weight", 1.0))
+    # merge groups that overlap (e.g. {2, 3} and {3}): they share the episodes of their counts
+    merged = []
+    for serves, rows in groups.items():
+        for m in merged:
+            if m[0] & serves:
+                m[0] |= serves
+                m[1].update(rows)
+                break
+        else:
+            merged.append([set(serves), dict(rows)])
+    rows = {}
+    for serves, w in merged:
+        rows.update(_largest_remainder(sum(counts[c] for c in serves), w))
+    for c, n in counts.items():  # rows that can only serve count c must fit in it
+        only_c = sum(rows[t["id"]] for t in cfg.tasks if set(MATRIX[t["id"]]["vials_on_table"]) & set(counts) == {c})
+        if only_c > n:
+            raise ValueError(f"rows that need {c} vial(s) on the table want {only_c} episodes, but only {n} have {c}")
+    return {"rows": rows, "counts": counts}
+
+
+def quotas(cfg: RunConfig) -> dict:
+    """Exact episode counts per split: {"val"|"train": {"rows": {id: n}, "counts": {vials: n}}, ...}.
+
+    Each split is drawn with :func:`draw_quotas`. Validation quotas come first, from ``val_episodes``; training is
+    ``episodes / val_episodes`` times each, so every task's validation share is exactly ``validation_fraction``
+    (with an integer ratio; otherwise training is drawn the same way from ``episodes`` and the per-task split is
+    approximate).
     """
     def draw(total):
-        counts = _largest_remainder(total, cfg.vials_on_table)
-        groups = {}  # frozenset of counts a row serves -> {row: weight}
-        for t in cfg.tasks:
-            serves = frozenset(MATRIX[t["id"]]["vials_on_table"]) & set(counts)
-            groups.setdefault(serves, {})[t["id"]] = float(t.get("weight", 1.0))
-        # merge groups that overlap (e.g. {2, 3} and {3}): they share the episodes of their counts
-        merged = []
-        for serves, rows in groups.items():
-            for m in merged:
-                if m[0] & serves:
-                    m[0] |= serves
-                    m[1].update(rows)
-                    break
-            else:
-                merged.append([set(serves), dict(rows)])
-        rows = {}
-        for serves, w in merged:
-            rows.update(_largest_remainder(sum(counts[c] for c in serves), w))
-        for c, n in counts.items():  # rows that can only serve count c must fit in it
-            only_c = sum(rows[t["id"]] for t in cfg.tasks if set(MATRIX[t["id"]]["vials_on_table"]) & set(counts) == {c})
-            if only_c > n:
-                raise ValueError(f"rows that need {c} vial(s) on the table want {only_c} episodes, but only {n} have {c}")
-        return {"rows": rows, "counts": counts}
+        return draw_quotas(cfg, total)
 
     out = {"val": draw(cfg.val_episodes)}
     ratio = cfg.episodes / cfg.val_episodes if cfg.val_episodes else None
@@ -353,9 +361,9 @@ class Planner:
     each episode's end through :meth:`on_episode_end`.
     """
 
-    def __init__(self, cfg: RunConfig, split: str, labeler: InstructionLabeler | None = None):
+    def __init__(self, cfg: RunConfig, split: str, labeler: InstructionLabeler | None = None, quota: dict | None = None):
         self.cfg, self.split = cfg, split
-        q = quotas(cfg)[split]
+        q = quota if quota is not None else quotas(cfg)[split]
         self.row_quota = dict(q["rows"])
         self.count_quota = {int(c): n for c, n in q["counts"].items()}
         self.labeler = labeler or InstructionLabeler(instructions="scene", generic_prob=0.0)
@@ -510,6 +518,44 @@ class Planner:
     def progress(self) -> str:
         return (f"{sum(self.done.values())}/{self.total} saved; by vials on the table "
                 + ", ".join(f"{c}: {self.count_done.get(c, 0)}/{n}" for c, n in sorted(self.count_quota.items())))
+
+
+class TestPlan(Planner):
+    """The closed-loop test episodes of a run config, in the training data's shares: vial counts from
+    ``vials_on_table`` and task rows as the generator would split ``episodes`` of them (:func:`draw_quotas`).
+
+    Scenes come from the config's test seed range (``seed + seed_offsets["test"] + i``), one episode per scene, in
+    one env. :meth:`next_count` says how many vials the next scene should have on the table (the eval starts it
+    with the other vials standing in the rack, see ``mdp.reset_vials_rack_random_layout``); :meth:`choose` picks
+    the episode's task row and target vial from the scene, like the generator. A scene that can't serve the count
+    or any open row (e.g. no unambiguous nearest vial) is skipped and the next seed is tried.
+    """
+
+    def __init__(self, cfg: RunConfig, episodes: int, labeler: InstructionLabeler | None = None):
+        super().__init__(cfg, "test", labeler, quota=draw_quotas(cfg, episodes))
+        self.first_seed = cfg.seed + cfg.seed_offsets["test"]
+        self.skipped: list[dict] = []  # {"scene_seed", "vials_on_table", "why"}
+
+    def next_count(self) -> int | None:
+        """Vials on the table for the next scene: the count with the most episodes still open (None: all done)."""
+        open_ = {c: self.need_count(c) for c in self.count_quota if self.need_count(c) > 0}
+        return max(open_, key=lambda c: (open_[c], c)) if open_ else None
+
+    def choose(self, ctrl, count: int) -> tuple[str, dict] | str:
+        """(target vial, request) for the scene ``ctrl`` sees, or the reason it can't serve an episode.
+
+        ``ctrl`` is a VialPickPlaceController used as a sensor (scene snapshot), reset with the scene's seed."""
+        snap = ctrl.scene_snapshot(None)
+        if len(snap["vials"]) != count:
+            return f"{len(snap['vials'])} vials off the rack, wanted {count}"
+        candidates = [v["name"] for v in snap["vials"] if v["state"] == "lying"]
+        if len(candidates) != count:
+            return f"only {len(candidates)} of the {count} vials off the rack lie on the table"
+        choice = self._choose(ctrl, candidates, snap, count)
+        return choice if choice is not None else "no open task row fits this scene"
+
+    def report(self) -> dict:
+        return {**super().report(), "first_seed": self.first_seed, "skipped_scenes": self.skipped}
 
 
 def recorded_so_far(root) -> tuple[list[dict], list]:

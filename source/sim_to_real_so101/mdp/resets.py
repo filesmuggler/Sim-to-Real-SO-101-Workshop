@@ -595,6 +595,10 @@ def reset_vials_rack_random_layout(
     ``gap`` of free table to the rack and to the other vials (room for the open jaw). With
     probability ``rack_placement_prob`` one random vial starts standing in a random rack slot.
     Falls back to :func:`reset_vials_rack`'s fixed layout if no layout is found.
+
+    ``env.vials_in_rack`` (``{env_id: k}``, set by the caller before the step that resets the env, like
+    ``env.scene_seeds``) overrides the draw for that env: exactly ``k`` random vials start standing in ``k`` distinct
+    random slots. The test eval uses it to start scenes with 3, 2 or 1 vials on the table.
     """
     env_ids = _resolve_env_ids(env, env_ids)
     device = env.unwrapped.device
@@ -614,15 +618,22 @@ def reset_vials_rack_random_layout(
         root = _t(robot_obj.data.root_pos_w)[env_id] - origin
         robot_xy = root[:2] + torch.tensor([0.023, 0.021], device=device)
 
-        placed_idx = -1
-        if torch.rand(1).item() < rack_placement_prob:
-            placed_idx = int(torch.randint(0, len(vial_objects), (1,)).item())
-        lying = [i for i in range(len(vial_objects)) if i != placed_idx]
+        forced = (getattr(env, "vials_in_rack", None) or {}).get(env_id)
+        if forced is not None:
+            if not 0 <= forced < min(len(vial_objects), n_slots + 1):
+                raise ValueError(f"vials_in_rack[{env_id}] = {forced}: needs 0 to {len(vial_objects) - 1} vials")
+            in_rack = torch.randperm(len(vial_objects))[:forced].tolist()
+        else:
+            in_rack = []
+            if torch.rand(1).item() < rack_placement_prob:
+                in_rack = [int(torch.randint(0, len(vial_objects), (1,)).item())]
+        lying = [i for i in range(len(vial_objects)) if i not in in_rack]
 
         layout = _sample_layout(len(lying), device, robot_xy, vial_radius_range, rack_radius_range,
                                 bearing_range, table_x_range, table_y_range, vial_yaw_range, rack_yaw_range, gap)
         if layout is None:
-            print("[WARNING] random layout: no collision-free layout found, using the fixed layout")
+            print("[WARNING] random layout: no collision-free layout found, using the fixed layout"
+                  + (f" (vials_in_rack {forced} not applied)" if forced else ""))
             reset_vials_rack(env, ids, vials, rack,
                              rack_pose_range={"x": (-0.04, 0.04), "y": (-0.01, 0.01), "yaw": (-0.5, 0.5)},
                              pose_range={"x": (-0.04, 0.04), "y": (-0.01, 0.01), "roll": (-0.3, 0.3), "yaw": (0.0, 0.0)},
@@ -653,11 +664,14 @@ def reset_vials_rack_random_layout(
             v.write_root_pose_to_sim_index(root_pose=torch.cat([pos, quat], -1), env_ids=ids)
             v.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
 
-        # optional vial standing in a random slot (slot local pose composed with the new rack pose)
-        if placed_idx >= 0:
-            k = int(torch.randint(0, n_slots, (1,)).item())
+        # vials standing in random slots (slot local pose composed with the new rack pose)
+        if forced is None:
+            slots = [int(torch.randint(0, n_slots, (1,)).item()) for _ in in_rack]
+        else:
+            slots = torch.randperm(n_slots)[:len(in_rack)].tolist()
+        for vi, k in zip(in_rack, slots):
             slot_pos, slot_quat = math_utils.combine_frame_transforms(
                 rack_pos, rack_quat, slot_pos_local[k][None], slot_rot_local[k][None])
-            v = vial_objects[placed_idx]
+            v = vial_objects[vi]
             v.write_root_pose_to_sim_index(root_pose=torch.cat([slot_pos, slot_quat], -1), env_ids=ids)
             v.write_root_velocity_to_sim_index(root_velocity=zero_vel, env_ids=ids)
