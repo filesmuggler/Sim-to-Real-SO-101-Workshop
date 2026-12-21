@@ -46,7 +46,7 @@ class TestEpisodes:
                    "target_cap", "target_side", "instruction")
 
     def __init__(self, env, cfg: RunConfig | None = None, episodes: int | None = None, split: str = "test",
-                 manifest: dict | None = None):
+                 manifest: dict | None = None, first_scene: int = 0):
         from sim_to_real_so101.utils.vial_pick_place import PickPlaceCfg, VialPickPlaceController
 
         if (cfg is None) == (manifest is None):
@@ -54,7 +54,7 @@ class TestEpisodes:
         self.u = env.unwrapped
         self.cfg = cfg
         self.manifest = manifest
-        self.plan = TestPlan(cfg, episodes, split=split) if cfg is not None else None
+        self.plan = TestPlan(cfg, episodes, split=split, first_scene=first_scene) if cfg is not None else None
         # used as a sensor only: scene snapshot for the target choice, vial poses and rack membership
         self.ctrl = VialPickPlaceController(env, cfg=PickPlaceCfg(verbose=False), env_id=0)
         self.n_vials = len(self.ctrl.vial_names)

@@ -255,6 +255,7 @@ def load(path) -> dict:
 def summary(m: dict) -> dict:
     """The manifest's identity, for run records and cards."""
     return {"file": m.get("_file"), "sha256": m.get("_sha256"), "name": m.get("name"), "split": m.get("split"),
-            "dataset": m.get("config", {}).get("dataset"), "first_scene_seed": m.get("first_scene_seed"),
+            "dataset": m.get("config", {}).get("dataset"), "first_scene": m.get("first_scene", 0),
+            "first_scene_seed": m.get("first_scene_seed"),
             "episodes": len(m.get("episodes", [])), "created_utc": m.get("created_utc"),
             "code_version": m.get("fingerprint", {}).get("code_version")}
