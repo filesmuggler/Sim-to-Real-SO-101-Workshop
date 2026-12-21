@@ -33,6 +33,43 @@ the run.
    headless unless `--visualizer` is given. Use `/usr/local/bin/python` (the Isaac Lab wrapper): plain
    `python` fails with "Isaac Sim not found".
 
+### Test eval of a dataset (`--test_plan`)
+
+The final result of a policy trained on a generated dataset comes from that dataset's **test scenes**: the
+config's test seed range (`seed + seed_offsets.test + i`, e.g. 12002026 + i for `act.yaml`), which no demo was
+ever recorded from. `--test_plan <config>` runs them closed loop, in the training data's distribution:
+
+- each episode is its own scene, reseeded from the next test seed;
+- 3, 2 and 1 vials on the table in the config's `vials_on_table` shares. All 3 vials are always in the scene:
+  the others start standing in random rack slots, as about half of the training data's 2-vial episodes did;
+- the task rows in the shares the generator would give them for that many episodes. The target is chosen like the
+  generator does (least represented cap and side first), and the policy gets that row's instruction;
+- a scene that can't serve the plan (e.g. no unambiguous nearest vial, or a rack vial that didn't stay in its
+  slot) is skipped and logged. The choice happens before the policy acts, so every policy gets the same scenes
+  (checked: identical start layouts across runs, also with a different action horizon, to 0.1 mm);
+- the env's own success termination is off. It fires on any vial in the rack, also one that started there and
+  was brushed. The episode ends when a vial that started on the table stands in the rack for 25 env steps, or at
+  the time limit. **Named vial** = that vial is the one the instruction names; **any vial** = some vial was placed.
+
+```bash
+docker exec -d -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12) \
+  -e PYTHONPATH=/workspace/Sim-to-Real-SO-101-Workshop/source \
+  -w /workspace/Sim-to-Real-SO-101-Workshop teleop \
+  bash -c "/usr/local/bin/python source/sim_to_real_so101/scripts/lerobot_eval.py \
+    --test_plan source/sim_to_real_so101/configs/datagen/act.yaml --num_episodes 60 --episode_length_s 40 \
+    --policy_host 127.0.0.1 --policy_port 5555 \
+    --repo_id <user>/<eval dataset> --repo_root outputs/<run> --model_name <model>/<step> \
+    > outputs/<run>.log 2>&1"
+```
+
+`--task` defaults to the config's `task_env` + `-Eval`. Each episode's `eval_results.jsonl` line adds `split:
+test`, `scene_seed`, `vials_on_table`, `vials_in_rack_at_start`, `task_id`, `ref_type`, `target` (with
+`target_cap`, `target_side`), `instruction`, `first_lifted`, `placed`, `success` (named vial) and
+`success_any`; `eval_runs.jsonl` gets the config, its text and the quotas; `meta/eval_test_plan.json` the
+achieved quotas and the skipped scenes. The card gets a Test results section: named and any-vial rates overall,
+by vials on the table and by instruction. Use the same config, `--num_episodes`, episode length and action
+horizon for every policy you compare.
+
 ### Action horizon
 
 `--action_horizon` is the number of env steps executed per server query. A policy is trained to play
