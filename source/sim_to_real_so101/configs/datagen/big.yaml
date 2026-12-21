@@ -1,0 +1,64 @@
+# Dataset generation run (SIM2R-68). Written by scripts/datagen_page.py or by hand.
+# Run it inside the sim container:
+#   python -m sim_to_real_so101.scripts.generate_dataset --config <this file>
+
+run_name: so101_vials_lang_big_v1                            # dataset folder name under output_root
+repo_id: filesmuggler/so101_vials_lang_big_v1                # training dataset on the Hub (training episodes + a copy of the validation episodes)
+val_repo_id: filesmuggler/so101_vials_lang_big_v1_val        # validation episodes alone
+upload_to_hf: true                                           # push both datasets when generation and checks finish
+private: false
+seed: 2026                                                   # scene seed = seed + seed_offsets[split] + scene number
+task_env: Lerobot-So101-Teleop-Vials-To-Rack-NoWalls-DR
+episodes: 1000                                               # training episodes
+validation_fraction: 0.1                                     # validation episodes = episodes x this, per task
+seed_offsets: {test: 2000000, train: 0, val: 1000000}        # train / validation / test scene seed ranges; test is only for the final closed-loop eval
+max_picks_per_scene: 3                                       # consecutive picks in one scene, arm home between them
+vials_on_table: {1: 0.334, 2: 0.333, 3: 0.333}               # share of episodes by vials off the rack when the episode starts
+cap_colors: [blue, red, pink]                                # drawn per vial, duplicates allowed
+generic_prob: 0.0                                            # every instruction names its vial
+label_mode: single                                           # one instruction per episode, regrasp included
+recovery_demo_fraction: 0.0                                  # deliberate miss and retry (needs #30); natural retries are always kept
+balance_over: [target_cap, target_side, vials_on_table]      # secondary balance within each task
+num_envs: 8                                                  # parallel envs in the sim
+output_root: datasets                                        # where the datasets are written (inside the container's repo folder)
+max_scenes_factor: 3.0                                       # stop a split after this many scenes per quota episode
+
+# Every task the generator can produce. Ticked in the web page = uncommented here.
+# Rows that can serve the same vial counts split those episodes equally; add `weight:` to change a share.
+tasks:
+  # --- Put, by cap colour (only when that colour is unique among the vials off the rack)
+  - {id: put_color_blue, instruction: "Put the vial with the blue cap in the rack"}
+  - {id: put_color_red, instruction: "Put the vial with the red cap in the rack"}
+  - {id: put_color_pink, instruction: "Put the vial with the pink cap in the rack"}
+  # --- Put, by position, from the robot's point of view
+  - {id: put_ord1_left, instruction: "Put the first vial from the left in the rack"}
+  - {id: put_ord2_left, instruction: "Put the second vial from the left in the rack"}
+  - {id: put_ord3_left, instruction: "Put the third vial from the left in the rack"}
+  - {id: put_ord1_right, instruction: "Put the first vial from the right in the rack"}
+  - {id: put_ord2_right, instruction: "Put the second vial from the right in the rack"}
+  - {id: put_ord3_right, instruction: "Put the third vial from the right in the rack"}
+  # --- Put, by distance (at least 3 cm closer to the robot than any other vial)
+  - {id: put_nearest, instruction: "Put the vial nearest the robot in the rack"}
+  # --- Put, the one vial that needs a regrasp  [not available yet: not a row in the first collection (SIM2R-68)]
+  # - {id: put_reorient, instruction: "Put the vial that needs reorienting in the rack"}
+  # --- Put, no vial named (baseline for comparison)  [not available yet: baseline without a named vial]
+  # - {id: put_generic, instruction: "Put a vial in the rack"}
+  # --- Put, the only vial on the table (every 1-vial episode)
+  - {id: put_only, instruction: "Put the vial in the rack"}
+  # --- Reorient, by cap colour (only when that colour is unique among the vials off the rack)  [not available yet: needs reorient-only episodes (#27)]
+  # - {id: reorient_color_blue, instruction: "Reorient the vial with the blue cap"}
+  # - {id: reorient_color_red, instruction: "Reorient the vial with the red cap"}
+  # - {id: reorient_color_pink, instruction: "Reorient the vial with the pink cap"}
+  # --- Reorient, by position, from the robot's point of view  [not available yet: needs reorient-only episodes (#27)]
+  # - {id: reorient_ord1_left, instruction: "Reorient the first vial from the left"}
+  # - {id: reorient_ord2_left, instruction: "Reorient the second vial from the left"}
+  # - {id: reorient_ord3_left, instruction: "Reorient the third vial from the left"}
+  # - {id: reorient_ord1_right, instruction: "Reorient the first vial from the right"}
+  # - {id: reorient_ord2_right, instruction: "Reorient the second vial from the right"}
+  # - {id: reorient_ord3_right, instruction: "Reorient the third vial from the right"}
+  # --- Reorient, by distance (at least 3 cm closer to the robot than any other vial)  [not available yet: needs reorient-only episodes (#27)]
+  # - {id: reorient_nearest, instruction: "Reorient the vial nearest the robot"}
+  # --- Reorient, the one vial that needs a regrasp  [not available yet: not a row in the first collection (SIM2R-68)]
+  # - {id: reorient_reorient, instruction: "Reorient the vial that needs reorienting"}
+  # --- Reorient, no vial named (baseline for comparison)  [not available yet: baseline without a named vial]
+  # - {id: reorient_generic, instruction: "Reorient a vial"}
