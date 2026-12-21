@@ -384,6 +384,10 @@ class GR00TRemotePolicy:
             print(f"[WARNING]: Server policy '{policy}' doesn't report n_action_steps and action_repeat: executing "
                   f"{self._action_horizon} env steps per query (the old default; set --action_horizon to override)")
 
+    def set_instruction(self, text: str) -> None:
+        """The language instruction sent with every following query (e.g. a new one per test episode)."""
+        self._lang_instruction = text
+
     def connect(self):
         """Connect to the GR00T policy server."""
         from sim_to_real_so101.gr00t_client.server_client import PolicyClient

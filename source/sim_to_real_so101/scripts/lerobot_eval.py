@@ -14,6 +14,7 @@
 # limitations under the License.
 import argparse
 import json
+import os
 import random
 import shlex
 import sys
@@ -35,9 +36,29 @@ parser.add_argument(
 parser.add_argument(
     "--num_envs", type=int, default=None, help="Number of environments to simulate."
 )
-parser.add_argument("--task", type=str, default=None, help="Name of the task.")
+parser.add_argument("--task", type=str, default=None,
+                    help="Name of the task. With --test_plan, default: the config's task_env + '-Eval'; with --scenes, "
+                    "the manifest's task.")
 parser.add_argument("--seed", type=int, default=1984, help="Environment seed")
 parser.add_argument("--num_episodes", type=int, default=10, help="Number of episodes to evaluate")
+parser.add_argument(
+    "--test_plan",
+    type=str,
+    default=None,
+    help="Dataset config (configs/datagen/*.yaml): run its closed-loop test instead of --seed's scenes. "
+    "--num_episodes test episodes in the training data's shares of vials on the table and task rows, each "
+    "with its own scene from the config's test seed range and its own instruction (see utils/test_episodes.py). "
+    "Success = the named vial in the rack. Replaces --lang_instruction.",
+)
+parser.add_argument(
+    "--scenes",
+    type=str,
+    default=None,
+    help="Scene manifest (scripts/make_scene_manifest.py): replay exactly its episodes, each from its scene seed with "
+    "its instruction, and stop if a scene doesn't start as the manifest says (layout, lights, cameras, colours). "
+    "Every checkpoint evaluated with the same manifest starts from the same scenes. Replaces --test_plan, "
+    "--num_episodes and --lang_instruction; --task defaults to the manifest's.",
+)
 parser.add_argument(
     "--episode_length_s",
     type=float,
@@ -110,6 +131,7 @@ import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import parse_env_cfg
 
 import sim_to_real_so101.tasks  # noqa: F401
+from sim_to_real_so101.utils import scene_manifest
 from sim_to_real_so101.utils.eval_scene import scene_layout
 from sim_to_real_so101.utils.keyboard import KeyboardControl
 from sim_to_real_so101.utils.run_info import code_version, package_versions
@@ -223,7 +245,9 @@ class EvalEpisodeRecorder:
             print("[RECORD] episode not saved: no frames", flush=True)
             return
         self._write_predictions(self.first_episode_index + self.queued, meta.get("action_horizon"))
+        instruction = meta.get("instruction")
         self.writer.episode_queue.put({
+            **({"tasks": [instruction] * n} if instruction and instruction != self.task else {}),
             "action_buffers": np.stack(f["action"]).astype(np.float32),
             "observation_buffer_tensor": np.stack(f["state"]).astype(np.float32),
             "rgb_buffer_tensors": {c: np.stack(f[c]) for c in self.cameras},
@@ -258,6 +282,23 @@ def main():
     started_at = datetime.now(timezone.utc)
     run_id = started_at.strftime("%Y%m%dT%H%M%SZ")
 
+    test_cfg = manifest = None
+    if args_cli.test_plan and args_cli.scenes:
+        raise SystemExit("[ERROR]: give --test_plan or --scenes, not both")
+    if args_cli.test_plan:
+        from sim_to_real_so101.utils.datagen import RunConfig
+
+        test_cfg = RunConfig.load(args_cli.test_plan)
+        args_cli.task = args_cli.task or f"{test_cfg.task_env}-Eval"
+    if args_cli.scenes:
+        manifest = scene_manifest.load(args_cli.scenes)
+        args_cli.task = args_cli.task or manifest["fingerprint"]["task"]
+        if args_cli.task != manifest["fingerprint"]["task"]:
+            raise SystemExit(f"[ERROR]: --task {args_cli.task}, but the manifest's scenes are of "
+                             f"{manifest['fingerprint']['task']}")
+    if (test_cfg or manifest) and (args_cli.num_envs or 1) != 1:
+        raise SystemExit("[ERROR]: --test_plan / --scenes run one env (scenes are seeded one reset at a time)")
+
     # parse configuration
     env_cfg = parse_env_cfg(
         args_cli.task,
@@ -278,8 +319,38 @@ def main():
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
+    scene_drift = []
+    if test_cfg is not None or manifest is not None:
+        from sim_to_real_so101.utils.test_episodes import configure_env_cfg
+
+        configure_env_cfg(env_cfg)
+    if manifest is not None:
+        scene_drift = scene_manifest.fingerprint_diffs(manifest["fingerprint"],
+                                                       scene_manifest.fingerprint(env_cfg, args_cli.task))
+        for d in scene_drift:
+            print(f"[SCENES] since the manifest was written: {d}", flush=True)
+
     # create environment
     env = gym.make(args_cli.task, cfg=env_cfg)
+
+    tests = None
+    if test_cfg is not None:
+        from sim_to_real_so101.utils.test_episodes import TestEpisodes
+
+        tests = TestEpisodes(env, test_cfg, args_cli.num_episodes)
+        args_cli.num_episodes = tests.total
+        print(f"[TEST] {args_cli.test_plan}: {tests.total} test episodes of {test_cfg.run_name}, quotas "
+              f"{tests.plan.row_quota}, by vials on the table {tests.plan.count_quota}; scene seeds from "
+              f"{tests.plan.first_seed}", flush=True)
+        tests.prepare()
+    if manifest is not None:
+        from sim_to_real_so101.utils.test_episodes import TestEpisodes
+
+        tests = TestEpisodes(env, manifest=manifest)
+        args_cli.num_episodes = tests.total
+        print(f"[SCENES] {args_cli.scenes} (sha256 {manifest['_sha256'][:12]}): {tests.total} {manifest['split']} "
+              f"episodes, scene seeds from {tests.first_seed}; every start is checked against it", flush=True)
+        tests.prepare()
 
     # print info (this is vectorized environment)
     print(f"[INFO]: Gym observation space: {env.observation_space}")
@@ -355,11 +426,17 @@ def main():
                 "versions": package_versions(),
                 "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
                 "first_episode_index": recorder.first_episode_index,
+                **({"test_plan": {"config": args_cli.test_plan, "config_text": Path(args_cli.test_plan).read_text(),
+                                  "run_name": test_cfg.run_name, "dataset": test_cfg.repo_id,
+                                  "first_scene_seed": tests.plan.first_seed, "row_quota": tests.plan.row_quota,
+                                  "count_quota": tests.plan.count_quota}} if test_cfg is not None else {}),
+                **({"scenes": {**scene_manifest.summary(manifest), "drift": scene_drift,
+                               "tolerances": manifest.get("tolerances")}} if manifest is not None else {}),
             }
 
         recorder.run_info_fn = run_record
 
-    def episode_meta(success, terminated, truncated, steps):
+    def episode_meta(success, terminated, truncated, steps, test=None):
         return {
             "eval_run": run_id,
             "success": bool(success),
@@ -374,6 +451,7 @@ def main():
             "model": args_cli.model_name,
             "action_horizon": policy.action_horizon,
             "layout": layout,  # where the rack and vials were when the policy first saw the scene
+            **(test or {}),  # --test_plan: scene seed, target, instruction, placed vial, named / any vial success
         }
 
     # reset environment
@@ -384,10 +462,7 @@ def main():
 
     # simulate environment
     actions = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
-    initial_action = torch.tensor(
-        [-0.2736, -0.6109, -0.0745, 1.5148, -1.6034, -0.1465],
-        device=env.unwrapped.device,
-    )
+    initial_action = torch.tensor(scene_manifest.INITIAL_ACTION, device=env.unwrapped.device)
 
     step = 0
     layout = None
@@ -409,11 +484,36 @@ def main():
                     bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]'
                 )
 
-            if step < 10:  # warmup, not critical but helps
+            if step < scene_manifest.WARMUP_STEPS:  # warm-up: the vials settle (a manifest's scenes are read here)
                 actions[:] = initial_action
 
             else:
-                if step == 10:  # the vials have settled; the policy is about to see the scene for the first time
+                if step == scene_manifest.WARMUP_STEPS:  # the vials have settled; the policy is about to see the scene for the first time
+                    if tests is not None:
+                        try:
+                            planned = tests.begin()
+                        except scene_manifest.SceneMismatch as e:  # stop cleanly; Kit would turn SystemExit into 0
+                            print(e, flush=True)
+                            if pbar is not None:
+                                pbar.close()
+                            if recorder is not None:
+                                recorder.drop("scene doesn't match the manifest")
+                                recorder.wait_until_written()
+                            env.close()
+                            sys.stdout.flush()
+                            os._exit(scene_manifest.SceneMismatch.EXIT_CODE)
+                        if planned is None:  # the scene can't serve the test plan: start the next one
+                            if recorder is not None:
+                                recorder.drop("scene skipped")
+                            obs, _ = env.reset()
+                            policy.reset()
+                            if recorder is not None:
+                                recorder.start()
+                            step = 0
+                            if pbar is not None:
+                                pbar.reset()
+                            continue
+                        policy.set_instruction(planned["instruction"])
                     try:
                         layout = scene_layout(env.unwrapped)
                     except Exception as e:  # documenting the scene must never stop an eval
@@ -438,6 +538,8 @@ def main():
             # Check for episode termination
             is_terminated = terminated.item() if terminated.numel() == 1 else terminated.any().item()
             is_truncated = truncated.item() if truncated.numel() == 1 else truncated.any().item()
+            if tests is not None and not (is_terminated or is_truncated) and tests.step():
+                is_terminated = True  # a vial that started on the table is standing in the rack
 
             if is_terminated or is_truncated:
                 if pbar is not None:
@@ -446,15 +548,19 @@ def main():
 
                 num_episodes += 1
 
-                success = is_terminated and not is_truncated
+                test = tests.end() if tests is not None else None
+                success = test["success"] if test is not None else (is_terminated and not is_truncated)
                 if success:
                     num_successes += 1
 
                 success_rate = (num_successes / num_episodes) * 100
-                print(f"[EPISODE {num_episodes}] {'SUCCESS' if success else 'TIMEOUT'} after {step} steps "
+                outcome = "SUCCESS" if success else "TIMEOUT"
+                if test is not None and not success:
+                    outcome = f"WRONG VIAL ({test['placed']})" if test["placed"] else "TIMEOUT"
+                print(f"[EPISODE {num_episodes}] {outcome} after {step} steps "
                       f"({step * env.unwrapped.step_dt:.1f} s)", flush=True)
                 if recorder is not None:
-                    recorder.finish(episode_meta(success, is_terminated, is_truncated, step))
+                    recorder.finish(episode_meta(success, is_terminated, is_truncated, step, test))
 
                 # Reset for next episode
                 obs, _ = env.reset()
@@ -474,6 +580,8 @@ def main():
                     pbar = None
 
                 print(f"[MANUAL RESET] Episode interrupted at step {step}")
+                if tests is not None:
+                    tests.end(counted=False)
                 if recorder is not None:
                     recorder.drop("manual reset")
                 obs, _ = env.reset()
@@ -491,6 +599,22 @@ def main():
                     pbar = None
                 print(f"[INFO]: Evaluated {args_cli.num_episodes} episodes")
                 print(f"[INFO]: Success Rate: {num_successes}/{args_cli.num_episodes} ({success_rate:.1f}%)")
+                if test_cfg is not None:
+                    report = tests.report()
+                    print(f"[TEST] {len(report['skipped_scenes'])} scene(s) skipped; quotas "
+                          f"{'filled' if report['finished'] else 'NOT filled'}", flush=True)
+                    if recorder is not None:
+                        path = Path(recorder.writer.dataset_root) / "meta" / "eval_test_plan.json"
+                        reports = json.loads(path.read_text()) if path.exists() else {}
+                        reports[run_id] = report
+                        path.write_text(json.dumps(reports, indent=1, default=str))
+                if manifest is not None:
+                    print(f"[SCENES] {tests.checked}/{tests.total} episodes started as in the manifest", flush=True)
+                    if recorder is not None:  # the card points to it; keep it with the episodes it describes
+                        path = (Path(recorder.writer.dataset_root) / "meta" / "eval_scenes"
+                                / f"{manifest['name']}_{manifest['_sha256'][:12]}.json")
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(Path(args_cli.scenes).read_bytes())
                 if recorder is not None:
                     recorder.drop("evaluation finished")  # the reset after the last episode opened a new one
                     recorder.wait_until_written()
