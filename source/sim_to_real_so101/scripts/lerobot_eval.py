@@ -35,9 +35,19 @@ parser.add_argument(
 parser.add_argument(
     "--num_envs", type=int, default=None, help="Number of environments to simulate."
 )
-parser.add_argument("--task", type=str, default=None, help="Name of the task.")
+parser.add_argument("--task", type=str, default=None,
+                    help="Name of the task. With --test_plan, default: the config's task_env + '-Eval'.")
 parser.add_argument("--seed", type=int, default=1984, help="Environment seed")
 parser.add_argument("--num_episodes", type=int, default=10, help="Number of episodes to evaluate")
+parser.add_argument(
+    "--test_plan",
+    type=str,
+    default=None,
+    help="Dataset config (configs/datagen/*.yaml): run its closed-loop test instead of --seed's scenes. "
+    "--num_episodes test episodes in the training data's shares of vials on the table and task rows, each "
+    "with its own scene from the config's test seed range and its own instruction (see utils/test_episodes.py). "
+    "Success = the named vial in the rack. Replaces --lang_instruction.",
+)
 parser.add_argument(
     "--episode_length_s",
     type=float,
@@ -110,6 +120,7 @@ import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import parse_env_cfg
 
 import sim_to_real_so101.tasks  # noqa: F401
+from sim_to_real_so101.mdp.resets import seed_scenes_first
 from sim_to_real_so101.utils.eval_scene import scene_layout
 from sim_to_real_so101.utils.keyboard import KeyboardControl
 from sim_to_real_so101.utils.run_info import code_version, package_versions
@@ -223,7 +234,9 @@ class EvalEpisodeRecorder:
             print("[RECORD] episode not saved: no frames", flush=True)
             return
         self._write_predictions(self.first_episode_index + self.queued, meta.get("action_horizon"))
+        instruction = meta.get("instruction")
         self.writer.episode_queue.put({
+            **({"tasks": [instruction] * n} if instruction and instruction != self.task else {}),
             "action_buffers": np.stack(f["action"]).astype(np.float32),
             "observation_buffer_tensor": np.stack(f["state"]).astype(np.float32),
             "rgb_buffer_tensors": {c: np.stack(f[c]) for c in self.cameras},
@@ -258,6 +271,15 @@ def main():
     started_at = datetime.now(timezone.utc)
     run_id = started_at.strftime("%Y%m%dT%H%M%SZ")
 
+    test_cfg = None
+    if args_cli.test_plan:
+        from sim_to_real_so101.utils.datagen import RunConfig
+
+        test_cfg = RunConfig.load(args_cli.test_plan)
+        args_cli.task = args_cli.task or f"{test_cfg.task_env}-Eval"
+        if (args_cli.num_envs or 1) != 1:
+            raise SystemExit("[ERROR]: --test_plan runs one env (scenes are seeded one reset at a time)")
+
     # parse configuration
     env_cfg = parse_env_cfg(
         args_cli.task,
@@ -278,8 +300,26 @@ def main():
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
+    if test_cfg is not None:
+        seed_scenes_first(env_cfg.events)  # each scene's reset draws from its own seed
+        if getattr(env_cfg.terminations, "success", None) is not None:
+            # it fires on any vial that ends up in the rack, also one that started there and was brushed;
+            # TestEpisodes ends the episode instead, when a vial that started on the table is placed
+            env_cfg.terminations.success = None
+
     # create environment
     env = gym.make(args_cli.task, cfg=env_cfg)
+
+    tests = None
+    if test_cfg is not None:
+        from sim_to_real_so101.utils.test_episodes import TestEpisodes
+
+        tests = TestEpisodes(env, test_cfg, args_cli.num_episodes)
+        args_cli.num_episodes = tests.total
+        print(f"[TEST] {args_cli.test_plan}: {tests.total} test episodes of {test_cfg.run_name}, quotas "
+              f"{tests.plan.row_quota}, by vials on the table {tests.plan.count_quota}; scene seeds from "
+              f"{tests.plan.first_seed}", flush=True)
+        tests.prepare()
 
     # print info (this is vectorized environment)
     print(f"[INFO]: Gym observation space: {env.observation_space}")
@@ -355,11 +395,15 @@ def main():
                 "versions": package_versions(),
                 "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
                 "first_episode_index": recorder.first_episode_index,
+                **({"test_plan": {"config": args_cli.test_plan, "config_text": Path(args_cli.test_plan).read_text(),
+                                  "run_name": test_cfg.run_name, "dataset": test_cfg.repo_id,
+                                  "first_scene_seed": tests.plan.first_seed, "row_quota": tests.plan.row_quota,
+                                  "count_quota": tests.plan.count_quota}} if tests is not None else {}),
             }
 
         recorder.run_info_fn = run_record
 
-    def episode_meta(success, terminated, truncated, steps):
+    def episode_meta(success, terminated, truncated, steps, test=None):
         return {
             "eval_run": run_id,
             "success": bool(success),
@@ -374,6 +418,7 @@ def main():
             "model": args_cli.model_name,
             "action_horizon": policy.action_horizon,
             "layout": layout,  # where the rack and vials were when the policy first saw the scene
+            **(test or {}),  # --test_plan: scene seed, target, instruction, placed vial, named / any vial success
         }
 
     # reset environment
@@ -414,6 +459,20 @@ def main():
 
             else:
                 if step == 10:  # the vials have settled; the policy is about to see the scene for the first time
+                    if tests is not None:
+                        planned = tests.begin()
+                        if planned is None:  # the scene can't serve the test plan: start the next one
+                            if recorder is not None:
+                                recorder.drop("scene skipped")
+                            obs, _ = env.reset()
+                            policy.reset()
+                            if recorder is not None:
+                                recorder.start()
+                            step = 0
+                            if pbar is not None:
+                                pbar.reset()
+                            continue
+                        policy.set_instruction(planned["instruction"])
                     try:
                         layout = scene_layout(env.unwrapped)
                     except Exception as e:  # documenting the scene must never stop an eval
@@ -438,6 +497,8 @@ def main():
             # Check for episode termination
             is_terminated = terminated.item() if terminated.numel() == 1 else terminated.any().item()
             is_truncated = truncated.item() if truncated.numel() == 1 else truncated.any().item()
+            if tests is not None and not (is_terminated or is_truncated) and tests.step():
+                is_terminated = True  # a vial that started on the table is standing in the rack
 
             if is_terminated or is_truncated:
                 if pbar is not None:
@@ -446,15 +507,19 @@ def main():
 
                 num_episodes += 1
 
-                success = is_terminated and not is_truncated
+                test = tests.end() if tests is not None else None
+                success = test["success"] if test is not None else (is_terminated and not is_truncated)
                 if success:
                     num_successes += 1
 
                 success_rate = (num_successes / num_episodes) * 100
-                print(f"[EPISODE {num_episodes}] {'SUCCESS' if success else 'TIMEOUT'} after {step} steps "
+                outcome = "SUCCESS" if success else "TIMEOUT"
+                if test is not None and not success:
+                    outcome = f"WRONG VIAL ({test['placed']})" if test["placed"] else "TIMEOUT"
+                print(f"[EPISODE {num_episodes}] {outcome} after {step} steps "
                       f"({step * env.unwrapped.step_dt:.1f} s)", flush=True)
                 if recorder is not None:
-                    recorder.finish(episode_meta(success, is_terminated, is_truncated, step))
+                    recorder.finish(episode_meta(success, is_terminated, is_truncated, step, test))
 
                 # Reset for next episode
                 obs, _ = env.reset()
@@ -474,6 +539,8 @@ def main():
                     pbar = None
 
                 print(f"[MANUAL RESET] Episode interrupted at step {step}")
+                if tests is not None:
+                    tests.end(counted=False)
                 if recorder is not None:
                     recorder.drop("manual reset")
                 obs, _ = env.reset()
@@ -491,6 +558,15 @@ def main():
                     pbar = None
                 print(f"[INFO]: Evaluated {args_cli.num_episodes} episodes")
                 print(f"[INFO]: Success Rate: {num_successes}/{args_cli.num_episodes} ({success_rate:.1f}%)")
+                if tests is not None:
+                    report = tests.report()
+                    print(f"[TEST] {len(report['skipped_scenes'])} scene(s) skipped; quotas "
+                          f"{'filled' if report['finished'] else 'NOT filled'}", flush=True)
+                    if recorder is not None:
+                        path = Path(recorder.writer.dataset_root) / "meta" / "eval_test_plan.json"
+                        reports = json.loads(path.read_text()) if path.exists() else {}
+                        reports[run_id] = report
+                        path.write_text(json.dumps(reports, indent=1, default=str))
                 if recorder is not None:
                     recorder.drop("evaluation finished")  # the reset after the last episode opened a new one
                     recorder.wait_until_written()
