@@ -1,0 +1,17 @@
+# Real recording of the SO-101 vials-to-rack task (SIM2R-71): the settings every session of this dataset shares.
+# Machine settings (ports, camera paths, calibration) are in the untracked local config, see local.example.yaml.
+
+name: so101_vials_real_v1          # session datasets: <name>_<split>_sNN (raw recording: <...>_raw)
+repo_owner: filesmuggler            # Hub namespace of the session datasets
+datagen_config: big.yaml            # source/sim_to_real_so101/configs/datagen/: task rows, vial counts, cap colours
+grid: grid_v1.yaml                  # so101_real/configs/: rack and vial cells on the table
+seed: 2026                          # episode i of a split uses scene seed seed + {train: 0, val: 1_000_000, test: 2_000_000} + i
+episodes: {train: 50, val: 10, test: 30}   # test: so101_eval rollouts only, never recorded as demos
+prefixes: [20, 50]                  # every task row appears within the first 20 and 50 train episodes
+episode_time_s: 60                  # an episode ends after this long, or earlier with the right arrow key
+
+# The physical vials. Each cap colour of a colour row must be here (big.yaml: blue, red, pink).
+vials:
+  - {name: vial_1, cap: blue}
+  - {name: vial_2, cap: red}
+  - {name: vial_3, cap: pink}

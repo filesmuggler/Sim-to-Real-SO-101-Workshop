@@ -17,8 +17,9 @@ MLOps (MLflow, S3, the GPU instance) live in the sibling repo `merry-n-pippin-tr
 | Recording datasets, relabeling, pushing to the Hub | `utils/lerobot_recorder.py`, `scripts/lerobot_agent.py`, `scripts/lerobot_push_dataset.py`, `scripts/relabel_dataset.py`, `utils/vial_instructions.py` | `docs/recording-and-upload.md` |
 | Policy eval in sim, frozen eval scenes, language-grounding protocol, eval datasets and cards | `scripts/lerobot_eval.py`, `utils/test_episodes.py`, `scripts/make_scene_manifest.py`, `utils/scene_manifest.py`, `utils/language_trials.py`, `utils/language_metrics.py`, `scripts/language_summary.py`, `utils/eval_scene.py`, `scripts/eval_push.py`, `scripts/eval_predictions_offline.py`, `gr00t_client/` | `docs/policy-evaluation.md` |
 | Real robot: calibration, control, eval rollout | `docker/real/scripts/` | `docker/README.md` |
+| Real demonstrations: recording to the dataset standard, table grid, finalize/check | `source/so101_real/`, `utils/dataset_spec.py` | `docs/real-recording.md` |
 
-Paths in the Code column are relative to `source/sim_to_real_so101/` unless they start with `docker/`.
+Paths in the Code column are relative to `source/sim_to_real_so101/` unless they start with `docker/` or `source/`.
 
 ## Running things
 
@@ -55,6 +56,9 @@ Paths in the Code column are relative to `source/sim_to_real_so101/` unless they
   - Never train on test scenes, never choose a checkpoint or tune on test results, and never generate data
     from test seeds.
   - Report final results only from the test range.
+  - Real data (`so101-real`): the same seed offsets pick each split's planned layouts. Train and validation are
+    separate recording sessions on the training cells; the held-out grid cells are test only, the start cells of
+    the targets in the real-robot eval, never recorded as demos.
 - **Lessons go in the matching `docs/<area>.md`** as symptom → cause → fix, with the exact error text.
   New areas get a page and a row in `docs/README.md`.
 - **Plans go in Notion, not the repo.** Plans, designs, backlogs and acceptance criteria belong in the

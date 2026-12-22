@@ -33,7 +33,7 @@ for real-world policy debugging and demos.
 # Imports
 # =============================================================================
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
 import logging
@@ -126,7 +126,7 @@ class So100Adapter:
         • Decoding model action chunks into real robot actions
     """
 
-    def __init__(self, policy_client: PolicyClient):
+    def __init__(self, policy_client: PolicyClient, camera_keys: List[str] | None = None):
         self.policy = policy_client
         self.last_info: Dict[str, Any] = {}  # info dict of the last server reply (e.g. {"policy": "act"})
 
@@ -140,7 +140,10 @@ class So100Adapter:
             "gripper.pos",
         ]
 
-        self.camera_keys = ["front", "wrist"]
+        # Robot camera names (--robot.cameras) sent to the server as obs["video"], in the names the policy was
+        # trained on: front/wrist for the NVIDIA checkpoints, ego/external_D455 for policies trained on this repo's
+        # datasets (sim_to_real_so101/utils/dataset_spec.py), which name the --robot.cameras the same way.
+        self.camera_keys = list(camera_keys or ["front", "wrist"])
 
     # -------------------------------------------------------------------------
     # Observation → Model Input
@@ -152,6 +155,10 @@ class So100Adapter:
         model_obs = {}
 
         # (1) Cameras
+        missing = [k for k in self.camera_keys if k not in obs]
+        if missing:
+            raise KeyError(f"cameras {missing} not in the robot observation: name --robot.cameras like --camera_keys "
+                           f"({self.camera_keys})")
         model_obs["video"] = {k: obs[k] for k in self.camera_keys}
 
         # (2) Arm + gripper state
@@ -253,6 +260,9 @@ class EvalConfig:
     # serve_policy.py for the real arm without --action-repeat.
     action_horizon: int | None = None
     lang_instruction: str = "Grab markers and place into pen holder."
+    # Camera names sent to the policy server, as named in --robot.cameras. Policies trained on this repo's datasets:
+    # --camera_keys='[ego, external_D455]' (dataset_spec.CAMERAS); the NVIDIA checkpoints: front, wrist.
+    camera_keys: List[str] = field(default_factory=lambda: ["front", "wrist"])
     play_sounds: bool = False
     timeout: int = 60
     rerun: bool = False
@@ -273,7 +283,7 @@ def eval(cfg: EvalConfig):
     so101_control.connect()
 
     policy_client = PolicyClient(host=cfg.policy_host, port=cfg.policy_port)
-    policy = So100Adapter(policy_client)
+    policy = So100Adapter(policy_client, cfg.camera_keys)
 
     joint_keys = policy.robot_state_keys
     obs_buffer: List[Dict[str, float]] = []
