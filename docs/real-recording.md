@@ -33,6 +33,19 @@ camera paths. It is gitignored because camera paths contain serial numbers. Use 
 (`ls -l /dev/v4l/by-id/`): `/dev/videoN` numbers change after a reboot. Check that the wrist camera has a native
 640×360 mode at 30 fps: `v4l2-ctl -d <path> --list-formats-ext`. LeRobot's OpenCV camera doesn't resize.
 
+**`failed to set capture_height=360 (actual_height=480, height_success=True)`**: the camera has no 640×360 mode. Use
+`type: opencv_resized` with a 16:9 `capture_width`/`capture_height` and `fourcc: MJPG` (example in
+`local.example.yaml`); [`so101_real/cameras`](../source/so101_real/so101_real/cameras/resized.py) downscales each
+frame to the standard's size. Without MJPG, 1280×720 can fall to about 6 fps on USB 2.0.
+
+**The camera lists 30 fps but delivers fewer**: LeRobot records the latest frame without waiting, so there is no
+error, only repeated frames (25 fps recorded at 30: about one in six). Measure the real rate:
+`v4l2-ctl -d <path> --set-fmt-video=width=1280,height=720,pixelformat=MJPG --stream-mmap --stream-count=90 --stream-to=/dev/null`.
+
+**The camera's `by-id` path disappears and its modes change** (kernel log: `USB disconnect`, then a new device with
+another vendor and product id): it dropped off USB and came back under a different identity, seen after switching
+modes quickly. Unplug it and plug it back in, then check the path and modes again before recording.
+
 ## The table
 
 Vials and the rack go on marked cells ([`configs/grid_v1.yaml`](../source/so101_real/so101_real/configs/grid_v1.yaml)),

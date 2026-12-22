@@ -40,6 +40,7 @@ DEFAULT_SESSION_CONFIG = CONFIGS / "real_v1.yaml"
 DEFAULT_LOCAL_CONFIG = Path(".local/so101_real.yaml")
 LABELS = "scene_labels.jsonl"
 RUNS = "so101_real_runs.jsonl"
+CAMERA_PLUGIN = "so101_real.cameras"  # registers the opencv_resized camera type with LeRobot
 
 
 # ------------------------------------------------------------------------------------------------ configs
@@ -106,6 +107,8 @@ def lerobot_command(local: dict, repo_id: str, root: Path, task: str, episode_ti
         f"--display_data={str(bool(local.get('display_data', False))).lower()}", "--play_sounds=false",
         f"--resume={str(resume).lower()}",
     ]
+    if any(c.get("type") == "opencv_resized" for c in local["cameras"].values()):
+        cmd.append(f"--robot.discover_packages_path={CAMERA_PLUGIN}")
     if local.get("follower_calibration_dir"):
         cmd.insert(4, f"--robot.calibration_dir={Path(local['follower_calibration_dir']).expanduser()}")
     if local.get("leader_calibration_dir"):
