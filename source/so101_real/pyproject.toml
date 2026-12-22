@@ -18,7 +18,7 @@ dependencies = [
 so101-real = "so101_real.cli:main"
 
 [tool.setuptools]
-packages = ["so101_real"]
+packages = ["so101_real", "so101_real.cameras"]
 
 [tool.setuptools.package-data]
 so101_real = ["configs/*.yaml"]

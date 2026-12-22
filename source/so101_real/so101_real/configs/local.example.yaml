@@ -19,4 +19,9 @@ cameras:
   ego: {type: opencv, index_or_path: /dev/v4l/by-id/REPLACE-wrist-camera-video-index0}
   external_D455: {type: opencv, index_or_path: /dev/v4l/by-id/REPLACE-front-camera-video-index0}
 
+# A wrist camera without a native 640x360 mode: capture a larger 16:9 mode and downscale it. MJPG, because raw YUYV
+# at 1280x720 is too slow over USB 2.0.
+#  ego: {type: opencv_resized, index_or_path: /dev/v4l/by-id/REPLACE-wrist-camera-video-index0,
+#        capture_width: 1280, capture_height: 720, fourcc: MJPG}
+
 display_data: false                 # true opens a rerun viewer for every episode
