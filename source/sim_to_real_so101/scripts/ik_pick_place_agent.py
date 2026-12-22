@@ -341,6 +341,7 @@ class VialEpisodeRecorder:
         self.saved_frames = 0
         self.target = target  # stop after this many saved episodes (None: no limit)
         self.on_end = None  # on_end(env id, vial, saved, instruction): an open episode was saved or dropped
+        self.end_layout = {}  # env id -> its layout when the controller reported a success, before env.step
         print(f"[RECORD] dataset {repo_root}, cameras {list(cameras)}, {fps} fps (every {self.stride} env steps), "
               f"{n} env(s)", flush=True)
 
@@ -369,6 +370,13 @@ class VialEpisodeRecorder:
         self.active[i], self.frames[i] = None, None
         if self.on_end is not None:
             self.on_end(i, vial, False, None)
+
+    def before_step(self, events_per_env):
+        """Read the layout of each env that reported a success this step, before env.step: a scene that finishes
+        with that pick is reset inside env.step, and the layout read in handle() would be the next scene's."""
+        for i, events in enumerate(events_per_env):
+            if any(ev[0] == "success" and self.active[i] == ev[1] for ev in events):
+                self.end_layout[i] = self._layout(i)
 
     def handle(self, i, events, step):
         """Episode boundaries for env i, from the events its controller emitted this step."""
@@ -421,7 +429,8 @@ class VialEpisodeRecorder:
                     info = ev[2] if len(ev) > 2 and isinstance(ev[2], dict) else {}
                     episode["meta"] = {  # -> meta/scene_labels.jsonl
                         "vial": vial, **(self.episode_info[i] or {}), "attempts": info.get("attempts"),
-                        "instruction": tasks[0], "layout_end": self._layout(i), **self.labels[i].meta()}
+                        "instruction": tasks[0], "layout_end": self.end_layout.pop(i, None) or self._layout(i),
+                        **self.labels[i].meta()}
                     self.writer.episode_queue.put(episode)
                     self.queued += 1
                     self.retried += int((info.get("attempts") or 1) > 1)
@@ -667,6 +676,8 @@ def main():
             u.scene_seeds = {i: scene_seed(started + k) for k, i in enumerate(renew)} if scene_seeds else {}
             u._agent_scene_done.zero_()
             u._agent_scene_done[renew] = True
+            if recorder is not None:
+                recorder.before_step([c.events for c in ctrls])
             obs, _, terminated, truncated, _ = env.step(actions)
             u.scene_seeds = {}
             # the task's own terminations (--keep_terminations) can also reset an env, mid-scene

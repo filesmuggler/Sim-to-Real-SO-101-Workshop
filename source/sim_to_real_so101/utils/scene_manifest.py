@@ -28,6 +28,10 @@ import math
 import os
 from pathlib import Path
 
+# Seated height of a rack vial's centre, and its tolerance. A start with a rack vial resting higher (on the rim or on
+# another vial) can fall during the trial and doesn't replay the same, so closed-loop scenes with one are skipped.
+from .vial_pick_place import SEATED_DZ_M, SEATED_TOL_M
+
 FORMAT = 1
 WARMUP_STEPS = 10  # env steps of INITIAL_ACTION before the policy sees the scene (lerobot_eval.py does the same)
 INITIAL_ACTION = [-0.2736, -0.6109, -0.0745, 1.5148, -1.6034, -0.1465]  # joint targets (rad) during the warm-up
@@ -38,11 +42,6 @@ YAW_TOL_DEG = 5.0
 JOINT_TOL_RAD = 0.02
 VALUE_TOL = 1e-4  # lights, cameras, colours: relative, at least this absolute
 
-# A vial seated in a rack slot has its centre this far above the rack's root (0.0568-0.0569 m in all 720
-# training and validation starts of so101_vials_act_v1). One that rests on the rim or on another vial sits
-# higher, can fall during the trial, and doesn't replay the same, so closed-loop scenes with one are skipped.
-SEATED_DZ_M = 0.0568
-SEATED_TOL_M = 0.003
 
 ROBOT_SHADER = "/Looks/material_a_3d_printed/Shader"  # as mdp.resets.randomize_robot_color
 

@@ -19,6 +19,7 @@ from pxr import Gf, Sdf
 
 import isaaclab.utils.math as math_utils
 from ._compat import _t
+from sim_to_real_so101.utils.vial_pick_place import SEATED_DZ_M, SEATED_TOL_M, VIAL_CENTRE_Z
 
 from isaaclab.assets import RigidObject
 from isaaclab.envs import ManagerBasedRLEnv
@@ -136,6 +137,12 @@ def any_vial_grasped(
 
 
 
+def _vial_centre_w(vial_pos_w: torch.Tensor, vial_quat_w: torch.Tensor) -> torch.Tensor:
+    """World position of the vials' centres (their roots are at the bottom; +z of the vial body towards the cap)."""
+    offset = torch.zeros_like(vial_pos_w)
+    offset[:, 2] = VIAL_CENTRE_Z
+    return vial_pos_w + math_utils.quat_apply(vial_quat_w, offset)
+
 
 def vial_placed_on_rack(
     env: ManagerBasedRLEnv,
@@ -150,8 +157,8 @@ def vial_placed_on_rack(
     rack_local_x_max: float = 0.12,
     rack_local_y_min: float = 0.0,
     rack_local_y_max: float = 0.12,
-    # Slot entries are at local z=0.1; rack body top at z=0.073
-    rack_local_z_max: float = 0.1,
+    # Vial centre at most this high in the rack frame: seated in a slot (not resting on the rim)
+    rack_local_z_max: float = SEATED_DZ_M + SEATED_TOL_M,
     # Orientation: abs(vial_up_z) must exceed this to count as "vertical" (in rack)
     vertical_threshold: float = 0.7,
 ) -> torch.Tensor:
@@ -163,7 +170,7 @@ def vial_placed_on_rack(
        with world Z (either up or down).  This distinguishes a vial sitting in a
        slot from one lying on its side on the rack surface.
     3. The vial's position in rack-local coordinates is within the rack's XY bounding box
-    4. The vial's rack-local Z is below the slot entry level (rack_local_z_max)
+    4. The vial's centre is seated in a slot: its rack-local Z is below rack_local_z_max (not on the rim)
     5. THIS SPECIFIC vial was grasped at some point in the last N steps
     6. THIS SPECIFIC vial is no longer grasped
 
@@ -179,7 +186,7 @@ def vial_placed_on_rack(
         rack_local_x_max: Rack local X maximum bound.
         rack_local_y_min: Rack local Y minimum bound.
         rack_local_y_max: Rack local Y maximum bound.
-        rack_local_z_max: Maximum rack-local Z for vial center (slot entry level).
+        rack_local_z_max: Maximum rack-local Z of the vial centre (seated height plus tolerance).
         vertical_threshold: The vial's up-vector projected onto world-Z must
             have abs value above this to be considered "vertical" (in the slot).
             Default 0.7 (~45° from vertical).
@@ -249,10 +256,11 @@ def vial_placed_on_rack(
         # --- Position check in rack-local coordinates ---
         vial_pos_relative = vial_pos_w - rack_pos_w
         vial_pos_local = math_utils.quat_apply(rack_quat_inv, vial_pos_relative)
+        vial_centre_local = math_utils.quat_apply(rack_quat_inv, _vial_centre_w(vial_pos_w, vial_quat_w) - rack_pos_w)
 
         vial_local_x = vial_pos_local[:, 0]
         vial_local_y = vial_pos_local[:, 1]
-        vial_local_z = vial_pos_local[:, 2]
+        vial_local_z = vial_centre_local[:, 2]
 
         x_in_bounds = (vial_local_x >= rack_local_x_min) & (vial_local_x <= rack_local_x_max)
         y_in_bounds = (vial_local_y >= rack_local_y_min) & (vial_local_y <= rack_local_y_max)
@@ -303,7 +311,7 @@ def vial_placed_on_rack_termination(
     rack_local_x_max: float = 0.12,
     rack_local_y_min: float = 0.0,
     rack_local_y_max: float = 0.12,
-    rack_local_z_max: float = 0.1,
+    rack_local_z_max: float = SEATED_DZ_M + SEATED_TOL_M,
     vertical_threshold: float = 0.7,
     confirm_steps: int = 25,
 ) -> torch.Tensor:
@@ -380,9 +388,10 @@ def vial_placed_on_rack_termination(
             is_vertical = torch.abs(vial_up_world[:, 2]) > vertical_threshold
 
             vial_pos_local = math_utils.quat_apply(rack_quat_inv, vial_pos_w - rack_pos_w)
+            vial_centre_local = math_utils.quat_apply(rack_quat_inv, _vial_centre_w(vial_pos_w, vial_quat_w) - rack_pos_w)
             x_ok = (vial_pos_local[:, 0] >= rack_local_x_min) & (vial_pos_local[:, 0] <= rack_local_x_max)
             y_ok = (vial_pos_local[:, 1] >= rack_local_y_min) & (vial_pos_local[:, 1] <= rack_local_y_max)
-            z_ok = vial_pos_local[:, 2] < rack_local_z_max
+            z_ok = vial_centre_local[:, 2] < rack_local_z_max
 
             vial_ok = was_placed & is_vertical & x_ok & y_ok & z_ok & (~vial_grasped_now)
             still_valid = still_valid | vial_ok

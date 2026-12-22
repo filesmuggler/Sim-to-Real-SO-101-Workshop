@@ -40,6 +40,11 @@ VIAL_RADIUS = 0.017  # collider radius (cap included)
 RACK_SIZE = 0.12
 RACK_TOP_Z = 0.073
 RACK_BOTTOM_Z = -0.006  # collider extent
+# A vial seated in a slot has its centre this far above the rack's root (0.0567-0.0569 m for every rack vial of
+# so101_vials_act_v1 and so101_vials_lang_big_v1 except two left on the rim). One resting on the rim or on another
+# vial sits higher: it isn't placed (a demo or eval success), can fall later, and doesn't replay the same.
+SEATED_DZ_M = 0.0568
+SEATED_TOL_M = 0.003
 
 # A joint-space move may get this much deeper into the scene margin than its start or end pose already is.
 SCENE_TOL = 0.001
@@ -302,12 +307,16 @@ class VialPickPlaceController:
         return origins[0, 0]
 
     def _in_rack(self, name) -> bool:
+        """Seated in a slot: upright, its root inside the rack's footprint and its centre at most SEATED_TOL_M above
+        the seated height. A vial standing on the rim or on another vial is not in the rack."""
         V = self._vial_T(name)
         if V[2, 2].abs() < 0.9:
             return False
         R = self._rack_T()
         p = R[:3, :3].T @ (V[:3, 3] - R[:3, 3])
-        return bool((p[0] > 0) & (p[0] < RACK_SIZE) & (p[1] > 0) & (p[1] < RACK_SIZE) & (p[2] < 0.1))
+        c = R[:3, :3].T @ (V[:3, :3] @ torch.tensor([0.0, 0.0, VIAL_CENTRE_Z], dtype=D) + V[:3, 3] - R[:3, 3])
+        return bool((p[0] > 0) & (p[0] < RACK_SIZE) & (p[1] > 0) & (p[1] < RACK_SIZE)
+                    & (c[2] < SEATED_DZ_M + SEATED_TOL_M))
 
     def _log(self, msg):
         self._last_log = msg

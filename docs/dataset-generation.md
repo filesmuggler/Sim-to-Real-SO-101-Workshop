@@ -278,6 +278,19 @@ new choice released the old one as unsaved and the save was then counted against
 keeps its open choices per env and vial, and releases one only when the vial was skipped before its first
 attempt, or when the env starts a new scene.
 
+**`layout_end` of a scene's last pick shows another scene: rack at z 0.06, every vial `lying` at z 0.05.**
+Seen in `so101_vials_lang_big_v1` (375 of 1100 episodes) and `so101_vials_act_v1` (300 of 660): exactly the
+episodes that end a scene. Cause: the controller reports the success and finishes the scene in the same step;
+the env resets inside that `env.step`, and the recorder read the layout only after it, so it got the next scene
+mid-spawn. Fix: `VialEpisodeRecorder.before_step` reads the layout of an env that reported a success before
+`env.step`. Datasets recorded before this: the end of a scene's last pick is only in its video; for the other
+picks, the next pick's `layout_start` shows where the vial came to rest.
+
+**A demo whose vial ended on the rack's rim was saved as a success.** Cause and fix: the in-rack test, see
+`docs/policy-evaluation.md` ("A vial left standing on the rack's rim counts as placed"). In the datasets recorded
+before the fix, one episode is affected among the picks that can be checked: validation episode 30 of
+`so101_vials_lang_big_v1` (1030 in the training repo's copy). Episode 40 (1040) starts with that vial on the rim.
+
 **`{"detail":[{"type":"missing","loc":["query","request"],...}]}` (HTTP 422) when saving from the page.**
 Cause: `from __future__ import annotations` turns the `Request` annotation into a string, and FastAPI can't
 resolve it because it is imported inside the function. Fix: the page doesn't use the future import.

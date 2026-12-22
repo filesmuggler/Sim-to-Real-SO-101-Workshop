@@ -81,6 +81,9 @@ off half-way:
   an env resets only once the script has finished its scene, never mid-transfer. The `-Eval` tasks would
   otherwise time out after 7.5 s and end at the first placed vial. `--keep_terminations` keeps them (next to
   `scene_done`).
+- **Placed** means seated in a slot: upright, inside the rack, the vial's centre within 3 mm of 0.0568 m above the
+  rack's root (`SEATED_DZ_M`). A vial left standing on the rim or on another vial is not placed: the attempt
+  failed, and since the vial isn't lying any more it is given up on and its episode dropped.
 - **Retries.** A failed attempt (missed grasp, failed insert) is followed by a recovery:
   the arm opens, backs off upwards and goes home. The vial is then retried, up to `PickPlaceCfg.max_attempts`
   (3) attempts.
@@ -199,7 +202,7 @@ Every saved episode gets one line in `<repo_root>/meta/scene_labels.jsonl`, what
 | `attempts` | Attempts it took (more than 1: the episode contains a miss, the recovery home and a retry) |
 | `instruction`, `ref_type`, `side`, `segments` | The task string(s), the reference type, the ordinal side, and per instruction its first frame and scene snapshot |
 | `request`, `request_ok` | What a target generator asked for (below), and whether that reference was valid |
-| `layout_start`, `layout_end` | Rack and vials when the episode started and when it was saved, in the robot frame: origin on the base yaw axis, +x ahead, +y the robot's left, with each object's distance and bearing from that axis ([utils/eval_scene.py](../source/sim_to_real_so101/utils/eval_scene.py)) |
+| `layout_start`, `layout_end` | Rack and vials when the episode started and when its success was reported (before the env could reset), in the robot frame: origin on the base yaw axis, +x ahead, +y the robot's left, with each object's distance and bearing from that axis ([utils/eval_scene.py](../source/sim_to_real_so101/utils/eval_scene.py)) |
 
 Each invocation also appends a line to `meta/recording_runs.jsonl`: the exact command, every argument, the
 first episode index, the scene seed range, the code version, package versions and GPU. The container has no
