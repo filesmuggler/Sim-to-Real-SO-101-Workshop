@@ -606,7 +606,10 @@ def reset_vials_rack_random_layout(
     rack_obj = env.scene[rack]
     robot_obj = env.scene[robot]
     origins = _t(env.scene.env_origins)
-    slots_view = XFormPrim(prim_paths_expr=f"{rack_obj.cfg.prim_path}/Body1/Mesh/top_[^/]*")
+    # one rack's slots (local to the rack, so the same in every env). The env-regex path would match every env's
+    # rack: with N envs, N x the slots, and randperm(n_slots) below would draw differently than with one env, which
+    # shifts every later draw of the reset (cap colours, sky) and changes the scene a seed makes
+    slots_view = XFormPrim(prim_paths_expr=f"{_env_prim_path(rack_obj.cfg.prim_path, 0)}/Body1/Mesh/top_[^/]*")
     slot_pos_local, slot_rot_local = (_t(a).to(device) for a in slots_view.get_local_poses())
     n_slots = len(slots_view.prims)
     zero_vel = torch.zeros((1, 6), device=device)

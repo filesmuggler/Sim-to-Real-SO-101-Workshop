@@ -335,6 +335,8 @@ def language_results(res: list[dict]) -> list[str]:
 def render_card(repo_id: str, root: Path, spec: dict, plots: list[Path], layout_plot: Path | None = None) -> str:
     res = read_jsonl(root / "meta" / "eval_results.jsonl")
     runs = read_jsonl(root / "meta" / "eval_runs.jsonl")
+    tp_path = root / "meta" / "eval_throughput.json"  # lerobot_eval.py --scenes: envs, wall time and rates per run
+    throughput = json.loads(tp_path.read_text()) if tp_path.exists() else {}
     n_ok = sum(r["success"] is True for r in res)
     s = [START, "## Evaluation run", ""]
     s += [spec.get("summary", "Policy evaluation recorded with `lerobot_eval.py`: every episode, success or not."), ""]
@@ -385,8 +387,14 @@ def render_card(repo_id: str, root: Path, spec: dict, plots: list[Path], layout_
     for run in runs:  # recorded by lerobot_eval.py
         s += [f"### Eval run `{run['eval_run']}` (started {run['started_at']}, first episode {run['first_episode_index']})", "",
               "Command, as recorded:", "", "```bash", run["command"], "```", "",
-              "Resolved at run time:", "", table(run["resolved"]), "",
-              f"Code version: `{run.get('code_version') or 'unknown'}`; GPU: `{run.get('gpu')}`; "
+              "Resolved at run time:", "", table(run["resolved"]), ""]
+        tp = throughput.get(run["eval_run"])
+        if tp:
+            s += [f"Throughput: {tp['episodes']} episodes on {tp['num_envs']} env(s) in {tp['wall_s'] / 60:.1f} min of "
+                  f"wall time, **{tp['episodes_per_hour']:.0f} episodes/h**, {tp['env_steps_per_s']:.1f} env-steps/s "
+                  f"(the sim waited {tp['paused_for_writer_s']:.0f} s for the video writer; GPU `{tp.get('gpu')}`).",
+                  ""]
+        s += [f"Code version: `{run.get('code_version') or 'unknown'}`; GPU: `{run.get('gpu')}`; "
               f"versions: `{json.dumps(run.get('versions'))}`", "",
               "<details><summary>All argument values</summary>", "", table(run["args"]), "", "</details>", ""]
     if not runs:  # older datasets: documented by hand in the spec

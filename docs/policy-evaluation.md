@@ -140,6 +140,38 @@ Replay it with the usual eval command, `--scenes` in place of `--test_plan` and 
   `meta/eval_scenes/<name>_<sha12>.json`. The card names the manifest and its hash, and the per-episode table
   shows each episode's sky. Two evals with the same manifest hash started from the same scenes.
 
+#### Several envs in one process (`--num_envs N`)
+
+A manifest of 120 or 450 scenes is hours of sim at one env. `--scenes` runs on N envs in one Isaac process: each
+env takes the next manifest episode as soon as its own ends, and all episodes go into one dataset and one card.
+
+```bash
+    lerobot_eval.py --scenes <manifest> --num_envs 4 --episode_length_s 40 --policy_host 127.0.0.1 \
+      --policy_port 5555 --repo_id <user>/<eval dataset> --repo_root outputs/<run> --model_name <model>/<step>
+```
+
+- **The scenes are the same at any N.** One waiting env is reset per env step, alone, so its reset events draw
+  from its own scene seed. The loop ends each episode itself: a vial placed (the success test), or the episode's
+  time limit. The task's own time-out and success terminations are replaced by one the loop sets, because they
+  would reset several envs in one step, unseeded. Every start is checked against the manifest as with one env,
+  so a manifest written with one env replays with N.
+- **Images are the same as with one env** (`utils/multi_env_render.py`, as in the IK agent): the dome light is
+  moved under each env (each env has its own sky, recorded under the same `/World/sky_light` key), every env's
+  lights are tagged with its render partition, the wrist camera's depth of field is compensated for the tiled
+  render, and the robot's instanced visuals are de-instanced.
+- **One policy client per env**, each with its own action queue and instruction, all on one server. The server
+  must answer each query on its own (a whole chunk per observation, no per-client state), as `serve_policy.py`
+  does: a reset from one env's client resets the server's policy for all.
+- **Recording:** each env buffers its open episode in RAM (about 2 GB for 40 s with two cameras). Episodes are
+  queued in the order they end; `manifest_episode` and `env_id` in `eval_results.jsonl` say which scene and env
+  each one was. When more than N episodes wait for the video writer, the sim pauses (it only advances in
+  `env.step`, so no episode changes).
+- **Throughput** goes to `meta/eval_throughput.json` per run (envs, episodes, wall time, episodes/h,
+  env-steps/s, the time the sim waited for the writer), and the card prints it under the run.
+- `--test_plan` stays at one env: its scenes are planned one at a time. Freeze them with
+  `make_scene_manifest.py` and run the manifest on N envs.
+- No 'R' manual reset with `--scenes`.
+
 ### Language-grounding eval (`--language`)
 
 Does a language-conditioned policy (π0.5, GR00T) pick the vial the instruction names? The protocol (Notion:
@@ -192,6 +224,17 @@ gives each its own rollout:
     the picked vial change? Near 0 means the language is ignored
   - **mirror rate**: ordinal trials naming the left or right vial where the mirrored one was picked
   - the confusion of named vs picked position, and per control what was picked and placed
+- **Intervals (95%)** count scenes, not trials, because a scene's trials share one layout. A rate whose scenes
+  give at most one outcome each (each control, "nearest", sensitivity per reference type) gets the Wilson
+  interval. A rate with several outcomes per scene (target accuracy overall and per in-turn type, mirror rate,
+  task success) gets a scene bootstrap: whole scenes are drawn with replacement 10,000 times (fixed seed), and
+  the interval is the 2.5th to 97.5th percentile of the draws' rates. At 0% or 100% every draw is the same, so
+  the interval falls back to Wilson over scenes.
+- **Conclusion rule** (Notion SIM2R-24), printed on the card: the policy *uses the instruction* if the lower end
+  of the target-accuracy interval is above chance. If the interval includes chance, the named vial is picked no
+  more often than at random. Instruction sensitivity then only says how: near 0 means always the same vial,
+  near its random-picker level (printed next to it, about 69% for 2–3 vials) a varying one. A policy that picks
+  at random scores high sensitivity, so sensitivity alone never shows that the instruction is used.
 - The card gets a "Language grounding" section; on the host,
   `python source/sim_to_real_so101/scripts/language_summary.py --root outputs/<run> [--json metrics.json]` prints
   the same tables.
@@ -326,6 +369,17 @@ so a script running evals for several checkpoints takes the run as finished.
 Cause: Kit shuts the app down on interpreter exit and the process ends with 0.
 Fix: stop cleanly (drop the open episode, let the recorder write the queued ones, close the env), then
 `os._exit(code)`. `--scenes` does this on a mismatch, with code 3.
+
+**With several envs, the same scene seed gives different caps and sky.**
+Symptom: with `--scenes --num_envs 4`, the first episode stops with `[SCENES] episode 0 (scene 11002097) doesn't
+start as in so101_vials_act_v1_val120_from71.json: 8 difference(s) ... layout.vials.0.cap: 'blue' != 'red' ...
+lights./World/sky_light.texture: 'burnt_warehouse_1k.exr' != 'abandoned_garage_1k.exr'`, while the vial and rack
+poses match. With one env the same scene matches.
+Cause: `reset_vials_rack_random_layout` read the rack slots with the env-regex path, which matches every env's
+rack: with 4 envs it saw 4 x the slots, so `torch.randperm(n_slots)` (the slots of the vials forced into the
+rack) drew differently, and every later draw of the reset (cap colours, then the sky) shifted.
+Fix: read one rack's slots (env 0's; slot poses are local to the rack). One env is unchanged, so manifests
+written before the fix still replay.
 
 **The same scene seed gives a different sky.**
 Symptom: `[SCENES] episode 0 (scene 11002026) doesn't start as in <manifest>: ...
