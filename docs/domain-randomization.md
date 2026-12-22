@@ -120,6 +120,11 @@ cap looks like a red one in normal light, so colour names hold only relative to 
   Each env's `Looks/material_a_3d_printed` got its own colour, but all robots rendered env 0's. Per-env material
   randomization needs those prims de-instanced (`uninstance_env_visuals` in `utils/multi_env_render.py`; the IK
   agent does it for `num_envs > 1`). The caps were fine: the vial USD isn't instanced.
+- **A reset event that counts prims with the env-regex path counts every env's.** `reset_vials_rack_random_layout`
+  found the rack slots with `{rack prim path}/Body1/Mesh/top_[^/]*`, which matches all envs' racks, so with N
+  envs `torch.randperm(n_slots)` drew from N x the slots and shifted every later draw of a seeded reset (the cap
+  colours and the sky changed; see the lesson in [policy-evaluation.md](policy-evaluation.md)). Build such paths
+  for one env with `_env_prim_path(path, env_id)`.
 - **Test scripts must call `env.reset()` inside `torch.inference_mode()`** if they step inside it. Otherwise
   observation terms that update buffers in place (e.g. `any_vial_grasped`) fail with
   "Inplace update to inference tensor outside InferenceMode is not allowed".

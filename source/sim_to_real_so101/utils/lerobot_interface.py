@@ -423,13 +423,14 @@ class GR00TRemotePolicy:
         return obs
 
     def _sim_obs_to_groot_inputs(
-        self, joint_positions: torch.Tensor, visual_obs: dict
+        self, joint_positions: torch.Tensor, visual_obs: dict, env_id: int = 0
     ) -> dict:
         """Convert Isaac Lab sim observations into the GR00T VLA input format.
 
         Args:
             joint_positions: Joint positions in sim radians, shape (6,).
-            visual_obs: Visual observation dict from env (e.g. rgb_ego, rgb_external_D455).
+            visual_obs: Visual observation dict from env (e.g. rgb_ego, rgb_external_D455), batched over envs.
+            env_id: Which env's images to send.
 
         Returns:
             Dict with ``video``, ``state``, and ``language`` keys,
@@ -444,7 +445,7 @@ class GR00TRemotePolicy:
         # Cameras → video dict
         model_obs["video"] = {}
         for camera in self._iface.cameras.keys():
-            img = visual_obs[f"rgb_{camera}"][0].cpu().numpy()
+            img = visual_obs[f"rgb_{camera}"][env_id].cpu().numpy()
             camera_name = rename[camera] if rename else camera
             model_obs["video"][camera_name] = img
 
@@ -512,7 +513,7 @@ class GR00TRemotePolicy:
         return chunk
 
     def get_action(
-        self, joint_positions: torch.Tensor, visual_obs: dict, log: bool = False
+        self, joint_positions: torch.Tensor, visual_obs: dict, log: bool = False, env_id: int = 0
     ) -> torch.Tensor:
         """Return the next sim action as a radians tensor.
 
@@ -521,15 +522,16 @@ class GR00TRemotePolicy:
 
         Args:
             joint_positions: Current joint positions in sim radians (6,).
-            visual_obs: Visual observation dict from env.
+            visual_obs: Visual observation dict from env, batched over envs.
             log: If True, send observation and action data to Rerun.
+            env_id: Which env this policy drives (one GR00TRemotePolicy per env; each keeps its own action queue).
 
         Returns:
             Tensor of mapped joint actions in sim radians, ready
             for ``env.step()``.
         """
         if len(self._action_queue) == 0:
-            model_input = self._sim_obs_to_groot_inputs(joint_positions, visual_obs)
+            model_input = self._sim_obs_to_groot_inputs(joint_positions, visual_obs, env_id)
             action_chunk, info = self._client.get_action(model_input)
             self._resolve_action_horizon(info)
             self.new_chunk = self._chunk_array(action_chunk)
@@ -548,7 +550,7 @@ class GR00TRemotePolicy:
             obs_log = {}
             for camera in self._iface.cameras.keys():
                 name = rename[camera] if rename else camera
-                obs_log[name] = visual_obs[f"rgb_{camera}"][0].cpu().numpy()
+                obs_log[name] = visual_obs[f"rgb_{camera}"][env_id].cpu().numpy()
             for i, joint in enumerate(self._iface.SO101_JOINT_ORDER):
                 obs_log[joint] = float(state_np[i])
 
