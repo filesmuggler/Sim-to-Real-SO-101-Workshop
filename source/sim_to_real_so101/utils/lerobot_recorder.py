@@ -28,6 +28,8 @@ from carb.eventdispatcher import get_eventdispatcher, Event
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
+from .dataset_spec import JOINT_NAMES, ROBOT_TYPE
+
 
 class LeRobotRecorder:
 
@@ -72,15 +74,8 @@ class LeRobotRecorder:
             "observation.state": {
                 "dtype": "float32",
                 "fps": self.fps,
-                "shape": (6,),
-                "names": [
-                    "shoulder_pan.pos",
-                    "shoulder_lift.pos",
-                    "elbow_flex.pos",
-                    "wrist_flex.pos",
-                    "wrist_roll.pos",
-                    "gripper.pos",
-                ],
+                "shape": (len(JOINT_NAMES),),
+                "names": list(JOINT_NAMES),
             }
         }
 
@@ -102,27 +97,13 @@ class LeRobotRecorder:
         self.LEADER_ACTION_FEATURES = {
             "action": {
                 "dtype": "float32",
-                "shape": (6,),
+                "shape": (len(JOINT_NAMES),),
                 "fps": self.fps,
-                "names": [
-                    "shoulder_pan.pos",
-                    "shoulder_lift.pos",
-                    "elbow_flex.pos",
-                    "wrist_flex.pos",
-                    "wrist_roll.pos",
-                    "gripper.pos",
-                ],
+                "names": list(JOINT_NAMES),
             }
         }
 
-        self.SO101_ACTION_NAMES = [
-            "shoulder_pan.pos",
-            "shoulder_lift.pos",
-            "elbow_flex.pos",
-            "wrist_flex.pos",
-            "wrist_roll.pos",
-            "gripper.pos",
-        ]
+        self.SO101_ACTION_NAMES = list(JOINT_NAMES)
 
         self.repo_id = repo_id
         self.dataset_root = dataset_root
@@ -194,7 +175,7 @@ class LeRobotRecorder:
             fps=self.fps,
             features=self.dataset_features,
             root=self.dataset_root,
-            robot_type="so101_follower",
+            robot_type=ROBOT_TYPE,
         )
 
         print(f"[INFO]: New dataset initialized - {self.dataset.root}")
