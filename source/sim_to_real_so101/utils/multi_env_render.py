@@ -19,8 +19,6 @@ NoWalls task with randomization off (env 0's images, 1 env vs 4 envs):
   off for the ``visuals`` prims (the ``collisions`` prims stay instanced), so each env uses its own material.
 
 Call them after the env is created (``gym.make``); they edit the USD stage and are no-ops for one env.
-:func:`match_single_env_render` calls all three. Before the env is created, :func:`per_env_sky` gives each env its
-own dome light, so that resetting one env doesn't change the sky of the others.
 """
 
 from __future__ import annotations
@@ -94,29 +92,3 @@ def uninstance_env_visuals(env, name: str = "visuals") -> int:
         for prim in prims:
             prim.SetInstanceable(False)
     return len(prims)
-
-
-def per_env_sky(env_cfg) -> bool:
-    """Move the task's global dome light under each env (``{ENV_REGEX_NS}/<name>``) when several envs run.
-
-    The DR tasks spawn one dome at ``/World/sky_light``, so re-randomizing it on one env's reset changes the sky of
-    every env, mid-episode. Per env, ``mdp.resets.randomize_sky_light`` samples each env's sky on its own reset, with
-    the same draws as the global dome (the start state keys both as ``/World/<name>``). Returns whether it moved.
-    """
-    sky = getattr(env_cfg.scene, "sky_light", None)
-    if env_cfg.scene.num_envs <= 1 or sky is None or sky.prim_path.startswith("{ENV_REGEX_NS}"):
-        return False
-    sky.prim_path = "{ENV_REGEX_NS}/" + sky.prim_path.rstrip("/").split("/")[-1]
-    return True
-
-
-def match_single_env_render(env) -> str:
-    """Apply the three fixes above (no-ops for one env). Returns a line for the log."""
-    if env.unwrapped.num_envs <= 1:
-        return ""
-    n_visuals = uninstance_env_visuals(env)
-    n_lights = partition_env_lights(env)
-    dof = compensate_tiled_dof(env)
-    return (f"{env.unwrapped.num_envs} envs: {n_visuals} instanced visuals made per-env (own materials), {n_lights} "
-            f"lights tagged with their env's render partition"
-            + (f", depth of field compensated for the tiled render ({', '.join(dof)})" if dof else ""))
