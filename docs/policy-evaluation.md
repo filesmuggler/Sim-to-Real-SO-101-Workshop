@@ -129,8 +129,8 @@ Replay it with the usual eval command, `--scenes` in place of `--test_plan` and 
   scenes). Changes to a randomization range or to the order of the reset events show the same way. Fingerprint
   differences are printed at the start (`[SCENES] since the manifest was written: ...`); the start states decide.
 - `--task` defaults to the manifest's task; `--num_episodes` and the instructions come from the manifest.
-- Recorded: each episode's `eval_results.jsonl` line gets the plan fields, `start` (its start state) and
-  `scene_manifest` (first 12 hex digits of the manifest's sha256); `eval_runs.jsonl` gets `scenes` (file, sha256,
+- Recorded: each episode's `eval_results.jsonl` line gets the plan fields, `start` (its start state),
+  `scene_manifest` (first 12 hex digits of the manifest's sha256), `manifest_episode` and `repeat`; `eval_runs.jsonl` gets `scenes` (file, sha256,
   split, dataset, first seed, any fingerprint drift); a copy of the manifest goes to
   `meta/eval_scenes/<name>_<sha12>.json`. The card names the manifest and its hash, and the per-episode table
   shows each episode's sky. Two evals with the same manifest hash started from the same scenes.
@@ -193,6 +193,49 @@ gives each its own rollout:
 - Develop and choose checkpoints on validation scenes (`--split val --first_scene` past the demos); a test
   language manifest is for the final result only.
 
+### Failure phases and comparing checkpoints
+
+With `--test_plan` or `--scenes`, every episode records the **deepest phase** each vial that started on the
+table reached. `phase` is the named vial's, `phase_any` the deepest of any table vial (also the value of `phase`
+in a control trial without a target). The phases, in order (`PHASES` in `utils/test_episodes.py`):
+
+| Phase | The vial |
+|---|---|
+| `not_lifted` | never rose 3 cm above where it started |
+| `lifted` | was lifted, but its centre never got over the rack's footprint while lifted |
+| `over_rack` | was held over the rack, but its centre never went below the rack's top (73 mm) |
+| `in_slot` | went into a slot (centre over the rack, below its top), but was never seated |
+| `seated` | was seated (the success test) at some step, but not for 25 steps in a row |
+| `placed` | seated 25 steps in a row: a success if it is the named vial |
+
+A failed episode's `phase` says where the attempt stopped. The console prints it for each failure
+(`TIMEOUT, target reached in_slot`), and the card has a table of failures by phase. Evals recorded before
+phase tracking have no `phase` field.
+
+**Comparing checkpoints.** Evaluate each checkpoint on the same manifest, each into its own `--repo_root`.
+Then pair their episodes on the host (no Isaac Sim, no extra packages):
+
+```bash
+python source/sim_to_real_so101/scripts/eval_compare.py \
+  --root outputs/eval_act_020000 --root outputs/eval_act_040000 --root outputs/eval_act_060000 --json cmp.json
+```
+
+- Per checkpoint: success count, rate, standard error and the 95% Wilson score interval, overall and by vials
+  on the table, and the failures by phase.
+- Per pair (each checkpoint against the previous one; `--against first` for the first): episodes are paired by
+  `(scene_manifest, manifest_episode, repeat)`. It prints the 2×2 table (both, only one, only the other,
+  neither), the difference in success rate with Newcombe's paired interval (1998, method 10, from the two Wilson
+  intervals) and the exact two-sided McNemar p-value (binomial test on the discordant pairs).
+- `--json` writes all of it plus the outcome table: one row per manifest episode with its scene seed, vials on
+  the table and each checkpoint's outcome.
+- `--metric success_any` compares "any vial from the table placed" instead of the named vial.
+- It stops if the roots used different manifests, if a root holds several models, or if a manifest episode
+  appears twice in a root (two runs appended to one dataset).
+
+The statistics are in `utils/eval_stats.py`. They reproduce the published examples: StatsDirect's Armitage
+and Berry data (20, 12, 2, 16 → 0.056156 to 0.329207) and the CAMIS MOVER-W example (20, 15, 6, 5 →
+0.002602 to 0.369943).
+
 ### Action horizon
 
 `--action_horizon` is the number of env steps executed per server query. A policy is trained to play
@@ -222,7 +265,7 @@ With `--repo_id` and `--repo_root`, every episode is saved, success or not, as a
 
 | File | Contents |
 |---|---|
-| `eval_results.jsonl` | One line per episode: success, terminated, truncated, env steps, duration, seed, instruction, model, action horizon, `eval_run`, and `layout` |
+| `eval_results.jsonl` | One line per episode: success, terminated, truncated, env steps, duration, seed, instruction, model, action horizon, `eval_run`, and `layout`; with `--test_plan` / `--scenes` also the plan fields, `success_any`, `first_lifted`, `placed`, `phase` and `phase_any` |
 | `eval_runs.jsonl` | One line per invocation: the exact command, every argument value, values resolved at run time (action horizon and its source, server policy type and the `n_action_steps`, `chunk_size` and `action_repeat` it reported, episode length, env step, recording stride), code version, package versions, GPU, first episode index |
 | `eval_predictions/episode_<index>.npz` | Every chunk the server returned, whole (not only the executed part): `query_env_step` (Q,) and `chunks` (Q, T, 6), env rate, dataset units |
 

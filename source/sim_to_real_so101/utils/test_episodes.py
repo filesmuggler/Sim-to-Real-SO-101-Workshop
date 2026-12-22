@@ -7,7 +7,8 @@ The episodes match the training data's distribution: scenes from the config's te
 3, 2 and 1 vials on the table in the config's ``vials_on_table`` shares (the other vials start standing in the
 rack), and the config's task rows in the shares the generator would give them. Each episode names its target vial
 with the row's instruction, like the training data. Success is the named vial standing in the rack; "any vial"
-counts a wrong vial placed too. Vials that started in the rack never count.
+counts a wrong vial placed too. Vials that started in the rack never count. A failed episode is labelled with
+the deepest phase its target reached (:attr:`TestEpisodes.PHASES`).
 
 Two modes:
 
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 from sim_to_real_so101.utils import scene_manifest
 from sim_to_real_so101.utils.datagen import MATRIX, RunConfig, TestPlan
+from sim_to_real_so101.utils.eval_stats import PHASES
 
 
 def configure_env_cfg(env_cfg) -> None:
@@ -41,6 +43,10 @@ def configure_env_cfg(env_cfg) -> None:
 class TestEpisodes:
     CONFIRM_STEPS = 25  # a vial must stand in the rack this many env steps in a row to count as placed
     LIFT_M = 0.03  # a vial counts as lifted once its root is this much above where it started
+    # the deepest phase a vial that started on the table reached, in order: never lifted; lifted; held over the rack
+    # (centre inside its footprint); in a slot (centre below the rack's top); seated (VialPickPlaceController._in_rack)
+    # but not for CONFIRM_STEPS in a row; placed (seated CONFIRM_STEPS in a row, the success test)
+    PHASES = PHASES
     MAX_SKIPS_IN_A_ROW = 50  # scenes in a row that can't serve the plan: something is wrong, stop
     PLAN_FIELDS = ("split", "scene_seed", "vials_on_table", "vials_in_rack_at_start", "task_id", "ref_type", "target",
                    "target_cap", "target_side", "instruction")
@@ -109,6 +115,7 @@ class TestEpisodes:
                 self.cur["language"] = {**ep["language"], "repeat": repeat}
             self.cur["scene_manifest"] = self.manifest["_sha256"][:12]
             self.cur["manifest_episode"] = ep["episode"]
+            self.cur["repeat"] = repeat  # with the manifest hash and episode, pairs checkpoints' episodes
         else:
             unseated = scene_manifest.unseated_rack_vials(start)
             choice = (f"rack vial not seated ({', '.join(unseated)} above seated)" if unseated
@@ -136,6 +143,7 @@ class TestEpisodes:
         self._on_table = [n for n in self.ctrl.vial_names if not self.ctrl._in_rack(n)]
         self._z0 = {n: self._z(n) for n in self._on_table}
         self._streak = dict.fromkeys(self._on_table, 0)
+        self._phase = dict.fromkeys(self._on_table, 0)  # index into PHASES, the deepest reached so far
         self._first_lifted = None
         self._placed = None
         sky = next((v for v in start["lights"].values() if v.get("texture")), {})
@@ -146,16 +154,37 @@ class TestEpisodes:
         return self.cur
 
     def step(self) -> bool:
-        """Track the first lifted vial and whether a vial is placed. True: a vial is placed, the episode ends."""
+        """Track the first lifted vial, each vial's deepest phase and whether a vial is placed. True: a vial is
+        placed, the episode ends."""
         if self.cur is None:
             return False
         for n in self._on_table:
-            if self._first_lifted is None and self._z(n) > self._z0[n] + self.LIFT_M:
+            lifted = self._z(n) > self._z0[n] + self.LIFT_M
+            if self._first_lifted is None and lifted:
                 self._first_lifted = n
-            self._streak[n] = self._streak[n] + 1 if self.ctrl._in_rack(n) else 0
+            seated = self.ctrl._in_rack(n)
+            self._streak[n] = self._streak[n] + 1 if seated else 0
             if self._placed is None and self._streak[n] >= self.CONFIRM_STEPS:
                 self._placed = n
+            self._phase[n] = max(self._phase[n], self._phase_now(n, lifted, seated))
         return self._placed is not None
+
+    def _phase_now(self, name, lifted, seated) -> int:
+        """Index into PHASES of where the vial is now (not the deepest so far)."""
+        if self._streak[name] >= self.CONFIRM_STEPS:
+            return 5
+        if seated:
+            return 4
+        from sim_to_real_so101.utils.vial_pick_place import RACK_SIZE, RACK_TOP_Z, VIAL_CENTRE_Z
+
+        V, R = self.ctrl._vial_T(name), self.ctrl._rack_T()
+        c = R[:3, :3].T @ (V[:3, :3] @ V.new_tensor([0.0, 0.0, VIAL_CENTRE_Z]) + V[:3, 3] - R[:3, 3])
+        over = bool((c[0] > 0) & (c[0] < RACK_SIZE) & (c[1] > 0) & (c[1] < RACK_SIZE))
+        if over and float(c[2]) < RACK_TOP_Z:
+            return 3
+        if over and lifted:
+            return 2
+        return 1 if lifted else 0
 
     def end(self, counted: bool = True) -> dict:
         """The episode's result fields for eval_results.jsonl; ``counted=False`` for an episode that was dropped."""
@@ -163,8 +192,13 @@ class TestEpisodes:
             return {}
         # a control trial without a target (empty, generic, absent reference) has no named-vial success
         named = None if self.cur["target"] is None else self._placed == self.cur["target"]
+        # the target's deepest phase; without a target (a control trial), the deepest any vial reached
+        deepest = max(self._phase.values(), default=0)
+        target = self.cur["target"]
+        phase = self._phase.get(target, 0) if target is not None else deepest
         res = {**self.cur, "first_lifted": self._first_lifted, "placed": self._placed,
-               "success": named, "success_any": self._placed is not None}
+               "success": named, "success_any": self._placed is not None,
+               "phase": self.PHASES[phase], "phase_any": self.PHASES[deepest]}
         if self.plan is not None:
             self.plan.on_episode_end(0, self.cur["target"], saved=counted, instruction=self.cur["instruction"])
         elif not counted:  # a dropped manifest episode is run again: begin() already pointed past it

@@ -268,6 +268,10 @@ def test_results(res: list[dict]) -> list[str]:
     if not test:
         return []
     split = CLOSED_LOOP_SPLITS[test[0]["split"]]
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # source/, for the package's pure-Python modules
+    from sim_to_real_so101.utils.eval_stats import PHASES, phase_pmf, rate
 
     def rates(rows):  # named-vial success counts only trials that name a vial (controls may not)
         n, any_ = len(rows), sum(r["success_any"] for r in rows)
@@ -283,8 +287,14 @@ def test_results(res: list[dict]) -> list[str]:
            "and an instruction from the config's task rows, in the training data's shares. **Named vial**: the vial "
            "the instruction names ended up standing in the rack (confirmed for 25 env steps). **Any vial**: some "
            "vial that started on the table did. Vials that started in the rack never count.", "",
-           "| Episodes | Named vial | Any vial |", "|---|---|---|", f"| all {len(test)} | {rates(test)} |", "",
-           "| Vials on the table | Episodes | Named vial | Any vial |", "|---|---|---|---|"]
+           "| Episodes | Named vial | Any vial |", "|---|---|---|", f"| all {len(test)} | {rates(test)} |", ""]
+    named = [r for r in test if r["success"] is not None]
+    if named:
+        w = rate(sum(r["success"] for r in named), len(named))
+        out += [f"Named vial: {w['k']}/{w['n']}, 95% Wilson interval {100 * w['wilson_low']:.1f}–"
+                f"{100 * w['wilson_high']:.1f}%, standard error {100 * w['se']:.1f} points. To compare checkpoints "
+                "evaluated on the same manifest, pair their episodes with `eval_compare.py`.", ""]
+    out += ["| Vials on the table | Episodes | Named vial | Any vial |", "|---|---|---|---|"]
     for c in sorted({r["vials_on_table"] for r in test}, reverse=True):
         rows = [r for r in test if r["vials_on_table"] == c]
         out.append(f"| {c} | {len(rows)} | {rates(rows)} |")
@@ -292,11 +302,20 @@ def test_results(res: list[dict]) -> list[str]:
     for ins in sorted({r["instruction"] for r in test}):
         rows = [r for r in test if r["instruction"] == ins]
         out.append(f"| {ins} | {len(rows)} | {rates(rows)} |")
+    failed = [r for r in named if not r["success"] and r.get("phase")]
+    if failed:
+        pmf = phase_pmf(failed)
+        out += ["", f"**Failures by the deepest phase the named vial reached** ({len(failed)} failed episodes): "
+                "`not_lifted` never lifted 3 cm; `lifted` lifted, never over the rack; `over_rack` held over the "
+                "rack, never in a slot; `in_slot` centre below the rack's top, never seated; `seated` seated, not for "
+                "25 env steps in a row.", "",
+                "| Deepest phase | Episodes | Share |", "|---|---|---|"]
+        out += [f"| {ph} | {pmf[ph]['k']} | {100 * pmf[ph]['share']:.0f}% |" for ph in PHASES if ph != "placed"]
     out += ["", "| Episode | Scene seed | Vials on the table | Instruction | Target (cap, side) | Sky | First lifted | "
-            "Placed | Named | Any |", "|---|---|---|---|---|---|---|---|---|---|"]
+            "Placed | Phase | Named | Any |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     out += [f"| {r['episode_index']} | {r['scene_seed']} | {r['vials_on_table']} | \"{r.get('instruction')}\" | "
             + (f"{r['target']} ({r.get('target_cap')}, {r.get('target_side')})" if r.get("target") else "–")
-            + f" | {_sky(r)} | {r.get('first_lifted') or ''} | {r.get('placed') or ''} "
+            + f" | {_sky(r)} | {r.get('first_lifted') or ''} | {r.get('placed') or ''} | {r.get('phase') or ''} "
             f"| {'–' if r['success'] is None else r['success']} | {r['success_any']} |" for r in test]
     return out + [""] + language_results(res)
 
