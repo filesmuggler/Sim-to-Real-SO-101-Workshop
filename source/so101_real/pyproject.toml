@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "so101_real"
+version = "0.1.0"
+description = "Record real SO-101 vials episodes to the same LeRobot dataset standard as the sim data"
+requires-python = ">=3.10"
+# sim_to_real_so101 (the dataset standard, task rows and instruction labels) is installed from the same repo:
+#   pip install --no-deps -e source/sim_to_real_so101 && pip install -e source/so101_real
+dependencies = [
+    "lerobot[core_scripts,feetech]==0.6.1",
+    "pyyaml",
+]
+
+[project.scripts]
+so101-real = "so101_real.cli:main"
+
+[tool.setuptools]
+packages = ["so101_real"]
+
+[tool.setuptools.package-data]
+so101_real = ["configs/*.yaml"]

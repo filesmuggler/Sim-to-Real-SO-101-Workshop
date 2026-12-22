@@ -1,0 +1,22 @@
+# Machine settings of the real-robot PC. Copy to .local/so101_real.yaml (gitignored) and fill in.
+# Camera paths contain serial numbers: keep them out of the repo.
+
+operator: your-name                 # written to every episode's labels
+datasets_root: datasets/real        # session datasets are written here
+
+follower: {port: /dev/ttyACM0, id: my_follower_arm}
+leader: {port: /dev/ttyACM1, id: my_leader_arm}
+
+# Folders holding <id>.json. LeRobot 0.6.1 looks in calibration/robots/so_follower and teleoperators/so_leader;
+# calibrations made with older LeRobot are in .../so101_follower and .../so101_leader.
+follower_calibration_dir: ~/.cache/huggingface/lerobot/calibration/robots/so101_follower
+leader_calibration_dir: ~/.cache/huggingface/lerobot/calibration/teleoperators/so101_leader
+
+# Camera names are fixed by the standard (ego = wrist, external_D455 = front); width, height and fps are set by the
+# recorder. Use /dev/v4l/by-id/... paths: /dev/videoN numbers change after a reboot. List them with
+# `ls -l /dev/v4l/by-id/` and the modes with `v4l2-ctl -d <path> --list-formats-ext`.
+cameras:
+  ego: {type: opencv, index_or_path: /dev/v4l/by-id/REPLACE-wrist-camera-video-index0}
+  external_D455: {type: opencv, index_or_path: /dev/v4l/by-id/REPLACE-front-camera-video-index0}
+
+display_data: false                 # true opens a rerun viewer for every episode
