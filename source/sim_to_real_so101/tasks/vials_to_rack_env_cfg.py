@@ -31,6 +31,7 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 
 from sim_to_real_so101 import assets
 from sim_to_real_so101.assets.so101 import S0101_CONTACT_GRASP_CFG
+from sim_to_real_so101.utils.vial_pick_place import SEATED_DZ_M, SEATED_TOL_M
 from sim_to_real_so101.mdp import (
     reset_vials_rack,
     reset_vials_rack_random_layout,
@@ -257,8 +258,8 @@ class VialsToRackObservationsCfg(TaskObservationsCfg):
                 "rack_local_x_max": 0.12,
                 "rack_local_y_min": 0.0,
                 "rack_local_y_max": 0.12,
-                # Slot entry at local z=0.1; vial center must be below this
-                "rack_local_z_max": 0.1,
+                # vial centre seated in a slot, not resting on the rim (utils/vial_pick_place.py)
+                "rack_local_z_max": SEATED_DZ_M + SEATED_TOL_M,
                 # abs(vial_up_z) must exceed this (vial is vertical, not on its side)
                 "vertical_threshold": 0.7,
             },
@@ -294,7 +295,7 @@ class VialsToRackTerminationsCfg:
             "rack_local_x_max": 0.12,
             "rack_local_y_min": 0.0,
             "rack_local_y_max": 0.12,
-            "rack_local_z_max": 0.1,
+            "rack_local_z_max": SEATED_DZ_M + SEATED_TOL_M,
             "vertical_threshold": 0.7,
         },
     )

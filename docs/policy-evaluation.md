@@ -48,8 +48,10 @@ ever recorded from. `--test_plan <config>` runs them closed loop, in the trainin
   slot) is skipped and logged. The choice happens before the policy acts, so every policy gets the same scenes
   (checked: identical start layouts across runs, also with a different action horizon, to 0.1 mm);
 - the env's own success termination is off. It fires on any vial in the rack, also one that started there and
-  was brushed. The episode ends when a vial that started on the table stands in the rack for 25 env steps, or at
-  the time limit. **Named vial** = that vial is the one the instruction names; **any vial** = some vial was placed.
+  was brushed. The episode ends when a vial that started on the table is seated in a slot for 25 env steps, or at
+  the time limit. Seated: upright, inside the rack, its centre within 3 mm of 0.0568 m above the rack's root
+  (`SEATED_DZ_M` in `utils/vial_pick_place.py`); a vial standing on the rim or on another vial is not placed.
+  **Named vial** = that vial is the one the instruction names; **any vial** = some vial was placed.
 
 ```bash
 docker exec -d -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12) \
@@ -95,7 +97,7 @@ docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12
   range, for the final result only. Never choose a checkpoint on a test manifest.
 - A scene whose rack vials aren't all seated after the warm-up is skipped (`rack vial not seated` in
   `skipped_scenes`), like `--test_plan` does. Seated means the vial's centre is within 3 mm of 0.0568 m above
-  the rack's root (`SEATED_DZ_M` in `utils/scene_manifest.py`).
+  the rack's root (`SEATED_DZ_M` in `utils/vial_pick_place.py`), the same test that decides a success.
 - The episodes are planned like `--test_plan` (vial counts, task rows, targets, instructions). Per episode the
   manifest stores the scene seed, that plan, and the **start state** read back from the scene after the
   10-step warm-up: rack and vial poses and states, cap colours, joint positions, every light (HDRI file,
@@ -287,6 +289,19 @@ instead of in its slot. It still counts as `in_rack`, but where it comes to rest
 fall into the free slot during the trial. All training starts have their rack vials seated.
 Fix: `--test_plan` and `make_scene_manifest.py` skip such scenes (`rack vial not seated`). Manifests written
 before this can contain them: write them again.
+
+**A vial left standing on the rack's rim counts as placed.**
+Symptom: `so101_vials_lang_big_v1_val` episode 30 (scene 1002042) is a saved demo, but its `layout_end` has
+`vial_3` `in_rack` at z 0.1233 with the rack at 0.0341: 3.2 cm above a seated vial (0.0568 m). The next pick in
+that scene starts with it there.
+Cause: the in-rack test (`_in_rack` in `utils/vial_pick_place.py`, and `rack_local_z_max` of the env's
+`vial_placed_on_rack` terms) took the vial's *root* below 0.1 m in the rack frame. A seated vial's root is at
+0.016 m, so a vial resting on the rim, on another vial or upside down passed. The IK agent's demo success, the
+eval's `placed` and the env's success termination all used it.
+Fix: a vial is placed only when its centre is within 3 mm of the seated height. Evals run before this can count a
+vial on the rim as a success: check the `layout` (`z` of an `in_rack` vial minus the rack's `z`) before comparing
+them with newer ones. The layout's `state` is still `in_rack` for such a vial, so `unseated_rack_vials` can find
+it.
 
 
 **ACT reaches the object, then hovers and stutters next to it.**
