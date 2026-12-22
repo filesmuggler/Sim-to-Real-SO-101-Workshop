@@ -571,6 +571,7 @@ def main():
                     outcome = f"CONTROL, placed {test['placed']}" if test["placed"] else "CONTROL, nothing placed"
                 elif test is not None and not success:
                     outcome = f"WRONG VIAL ({test['placed']})" if test["placed"] else "TIMEOUT"
+                    outcome += f", target reached {test['phase']}"
                 print(f"[EPISODE {num_episodes}] {outcome} after {step} steps "
                       f"({step * env.unwrapped.step_dt:.1f} s)", flush=True)
                 if recorder is not None:

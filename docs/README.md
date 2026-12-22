@@ -11,7 +11,7 @@ Each page covers one area: what broke, why, and what fixed it.
 | [domain-randomization.md](domain-randomization.md) | What each task randomizes on reset (poses, lights, cameras, robot and vial cap colors) and how to change it |
 | [ik-pick-place.md](ik-pick-place.md) | The scripted IK pick-and-place agent: how it moves a vial, recording demonstrations with it, and running many envs in parallel |
 | [dataset-generation.md](dataset-generation.md) | Generating a balanced training + validation dataset from a task config (exact quotas per instruction and vial count, seed ranges, checks), publishing it, and the config page |
-| [policy-evaluation.md](policy-evaluation.md) | Running a policy eval in sim, what it records (results, run parameters, predictions, scene layouts), and pushing it with a documented dataset card |
+| [policy-evaluation.md](policy-evaluation.md) | Running a policy eval in sim, what it records (results, failure phases, run parameters, predictions, scene layouts), comparing checkpoints, and pushing it with a documented dataset card |
 | [real-recording.md](real-recording.md) | Recording real teleoperated episodes with `so101-real` to the sim dataset standard (units, camera names, instructions, labels, held-out cells), finalizing and checking them for a merge with sim data |
 
 ## Quick check after any change

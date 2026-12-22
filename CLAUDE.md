@@ -15,7 +15,7 @@ MLOps (MLflow, S3, the GPU instance) live in the sibling repo `merry-n-pippin-tr
 | Scripted demos, multi-env, IK | `scripts/ik_pick_place_agent.py`, `utils/vial_pick_place.py`, `utils/so101_kinematics.py`, `utils/multi_env_render.py` | `docs/ik-pick-place.md` |
 | Balanced dataset generation from a task config, its checks, page and push | `scripts/generate_dataset.py`, `utils/datagen.py`, `utils/datagen_checks.py`, `scripts/datagen_push.py`, `scripts/datagen_page.py`, `configs/datagen/` | `docs/dataset-generation.md` |
 | Recording datasets, relabeling, pushing to the Hub | `utils/lerobot_recorder.py`, `scripts/lerobot_agent.py`, `scripts/lerobot_push_dataset.py`, `scripts/relabel_dataset.py`, `utils/vial_instructions.py` | `docs/recording-and-upload.md` |
-| Policy eval in sim, frozen eval scenes, language-grounding protocol, eval datasets and cards | `scripts/lerobot_eval.py`, `utils/test_episodes.py`, `scripts/make_scene_manifest.py`, `utils/scene_manifest.py`, `utils/language_trials.py`, `utils/language_metrics.py`, `scripts/language_summary.py`, `utils/eval_scene.py`, `scripts/eval_push.py`, `scripts/eval_predictions_offline.py`, `gr00t_client/` | `docs/policy-evaluation.md` |
+| Policy eval in sim, frozen eval scenes, language-grounding protocol, eval datasets and cards | `scripts/lerobot_eval.py`, `utils/test_episodes.py`, `scripts/make_scene_manifest.py`, `utils/scene_manifest.py`, `utils/language_trials.py`, `utils/language_metrics.py`, `scripts/language_summary.py`, `utils/eval_scene.py`, `scripts/eval_push.py`, `scripts/eval_compare.py`, `utils/eval_stats.py`, `scripts/eval_predictions_offline.py`, `gr00t_client/` | `docs/policy-evaluation.md` |
 | Real robot: calibration, control, eval rollout | `docker/real/scripts/` | `docker/README.md` |
 | Real demonstrations: recording to the dataset standard, table grid, finalize/check | `source/so101_real/`, `utils/dataset_spec.py` | `docs/real-recording.md` |
 
@@ -26,7 +26,7 @@ Paths in the Code column are relative to `source/sim_to_real_so101/` unless they
 - Sim code runs inside the `teleop` container (`docker/README.md`) with `/usr/local/bin/python`, the Isaac Lab
   wrapper. Plain `python` fails with "Isaac Sim not found". There is no `--headless` flag: runs are headless
   unless `--visualizer` is given.
-- Host-side tools (`eval_push.py`, `eval_predictions_offline.py`) need LeRobot, `huggingface_hub` and matplotlib.
+- Host-side tools (`eval_push.py`, `eval_predictions_offline.py`; `eval_compare.py` needs only Python) need LeRobot, `huggingface_hub` and matplotlib.
   The container writes `outputs/` as root, so `chown` the run folder before writing to it from the host.
 - After any change to tasks, `mdp/` or `utils/`, run the smoke test over all eight tasks (command in
   `docs/README.md`). Every task must print `SMOKE DONE`.
