@@ -16,9 +16,7 @@ The start state (all in env 0, positions in the env frame, m):
 
 - ``layout``: rack and vial poses, vial states and cap colours, as :func:`utils.eval_scene.scene_layout`
 - ``robot_joints``: joint positions (rad), in the robot's joint order
-- ``lights``: every light: type, exposure, intensity, colour temperature, HDRI file (name only), pose. A dome
-  light is keyed ``/World/<name>`` whether it is the task's one global prim or one per env (``lerobot_eval.py`` and
-  the IK agent move it under each env when several run), so a manifest written with one env replays with N.
+- ``lights``: every light: type, exposure, intensity, colour temperature, HDRI file (name only), pose
 - ``cameras``: every camera prim: focal length, horizontal aperture, pose
 - ``robot_color``: the robot material's colour; ``mat_yaw_deg``: the mat's yaw
 """
@@ -115,8 +113,6 @@ def start_state(env, env_id: int = 0) -> dict:
         for prim in Usd.PrimRange(root):
             path = str(prim.GetPath())
             key = path.replace(env_root, "{ENV}", 1) if env_root else path
-            if env_root and prim.GetTypeName() == "DomeLight":  # a per-env copy of the task's global dome
-                key = f"/World/{prim.GetName()}"
             if prim.HasAPI(UsdLux.LightAPI):
                 tex = _attr(prim, "inputs:texture:file")
                 lights[key] = {

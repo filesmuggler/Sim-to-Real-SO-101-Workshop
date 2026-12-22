@@ -19,7 +19,6 @@ import random
 import shlex
 import sys
 import time
-from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from tqdm import tqdm
@@ -35,9 +34,7 @@ parser.add_argument(
     help="Disable fabric and use USD I/O operations.",
 )
 parser.add_argument(
-    "--num_envs", type=int, default=None,
-    help="Number of environments to simulate. With --scenes, the manifest's episodes are spread over them: each env "
-    "takes the next episode as soon as its own ends (one recording, one card). --test_plan runs one env.",
+    "--num_envs", type=int, default=None, help="Number of environments to simulate."
 )
 parser.add_argument("--task", type=str, default=None,
                     help="Name of the task. With --test_plan, default: the config's task_env + '-Eval'; with --scenes, "
@@ -138,15 +135,12 @@ import numpy as np
 import torch
 
 import isaaclab_tasks  # noqa: F401
-from isaaclab.managers import TerminationTermCfg
-from isaaclab.utils import configclass
 from isaaclab_tasks.utils import parse_env_cfg
 
 import sim_to_real_so101.tasks  # noqa: F401
 from sim_to_real_so101.utils import scene_manifest
 from sim_to_real_so101.utils.eval_scene import scene_layout
 from sim_to_real_so101.utils.keyboard import KeyboardControl
-from sim_to_real_so101.utils.multi_env_render import match_single_env_render, per_env_sky
 from sim_to_real_so101.utils.run_info import code_version, package_versions
 from sim_to_real_so101.utils.lerobot_interface import (
     LeRobotSO101Interface,
@@ -156,18 +150,6 @@ from sim_to_real_so101.utils.lerobot_interface import (
 
 def _t(x):
     return x.torch if hasattr(x, "torch") else x
-
-
-def _scene_done(env):
-    """Termination term the --scenes loop sets itself: the env it marks is reset inside the next env.step(), alone,
-    so its scene is seeded on its own (mdp.resets.reseed_scene)."""
-    done = getattr(env, "_eval_scene_done", None)
-    return done if done is not None else torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
-
-
-@configclass
-class _SceneTerminationsCfg:
-    scene_done = TerminationTermCfg(func=_scene_done, time_out=False)
 
 
 class EvalEpisodeRecorder:
@@ -209,51 +191,48 @@ class EvalEpisodeRecorder:
         self.run_info_fn = None  # callable returning this run's record for meta/eval_runs.jsonl
         self._run_written = False
         self.queued = 0
-        # per env: the open episode's frames and server queries (with --scenes, each env records its own episodes;
-        # they are queued in the order they end)
-        self.frames = {}
-        self.queries = {}
+        self.frames = None
         print(f"[RECORD] dataset {repo_root}, cameras {list(cameras)}, {fps} fps (every {self.stride} env steps)",
               flush=True)
 
-    def start(self, env_id=0):
-        self.frames[env_id] = {"action": [], "state": [], **{c: [] for c in self.cameras}}
-        self.queries[env_id] = []  # (env step, whole chunk) for every server query of this episode
+    def start(self):
+        self.frames = {"action": [], "state": [], **{c: [] for c in self.cameras}}
+        self.queries = []  # (env step, whole chunk) for every server query of this episode
 
-    def capture_prediction(self, step, chunk, env_id=0):
+    def capture_prediction(self, step, chunk):
         """Store a whole chunk the server returned at this env step."""
-        if self.frames.get(env_id) is not None and chunk is not None:
-            self.queries[env_id].append((int(step), np.asarray(chunk, dtype=np.float32)))
+        if self.frames is not None and chunk is not None:
+            self.queries.append((int(step), np.asarray(chunk, dtype=np.float32)))
 
-    def _write_predictions(self, episode_index, action_horizon, queries):
-        if not queries:
+    def _write_predictions(self, episode_index, action_horizon):
+        if not self.queries:
             return
         path = Path(self.writer.dataset_root) / "meta" / self.PREDICTIONS_DIR / f"episode_{episode_index:06d}.npz"
         path.parent.mkdir(parents=True, exist_ok=True)
-        lengths = {c.shape[0] for _, c in queries}
+        lengths = {c.shape[0] for _, c in self.queries}
         t = max(lengths)
-        chunks = np.full((len(queries), t, 6), np.nan, np.float32)  # NaN-pad if a chunk was shorter
-        for i, (_, c) in enumerate(queries):
+        chunks = np.full((len(self.queries), t, 6), np.nan, np.float32)  # NaN-pad if a chunk was shorter
+        for i, (_, c) in enumerate(self.queries):
             chunks[i, : c.shape[0]] = c
         np.savez_compressed(
             path,
-            query_env_step=np.array([s for s, _ in queries], np.int64),
+            query_env_step=np.array([s for s, _ in self.queries], np.int64),
             chunks=chunks,
             record_every_n_env_steps=np.int64(self.stride),
             action_horizon=np.int64(action_horizon if action_horizon is not None else -1),
             source=np.array("recorded"),
         )
 
-    def capture(self, obs, actions, step, env_id=0):
+    def capture(self, obs, actions, step):
         """Store the observation the policy saw at this step and the action sent to the env."""
-        f = self.frames.get(env_id)
-        if f is None or step % self.stride:
+        if self.frames is None or step % self.stride:
             return
-        joints = _t(obs["policy"]["joint_pos_obs"])[env_id].to(torch.float32)
-        f["state"].append(self.iface.get_raw_actions_from_radians(joints).cpu().numpy())
-        f["action"].append(self.iface.get_raw_actions_from_radians(actions[env_id].to(torch.float32)).cpu().numpy())
+        joints = _t(obs["policy"]["joint_pos_obs"])[0].to(torch.float32)
+        self.frames["state"].append(self.iface.get_raw_actions_from_radians(joints).cpu().numpy())
+        self.frames["action"].append(
+            self.iface.get_raw_actions_from_radians(actions[0].to(torch.float32)).cpu().numpy())
         for c in self.cameras:
-            f[c].append(_t(obs["visual"][f"rgb_{c}"])[env_id][..., :3].to(torch.uint8).cpu().numpy())
+            self.frames[c].append(_t(obs["visual"][f"rgb_{c}"])[0][..., :3].to(torch.uint8).cpu().numpy())
 
     def write_run(self):
         """Append this run's record to meta/eval_runs.jsonl (once, by the time its first episode is queued)."""
@@ -266,17 +245,14 @@ class EvalEpisodeRecorder:
         self._run_written = True
         print(f"[RECORD] run parameters written to {path}", flush=True)
 
-    def finish(self, meta, env_id=0):
-        """Queue env_id's open episode with its result fields; returns its dataset episode index (None: not saved)."""
+    def finish(self, meta):
         self.write_run()
-        f = self.frames.pop(env_id, None)
-        queries = self.queries.pop(env_id, [])
+        f, self.frames = self.frames, None
         n = 0 if f is None else len(f["action"])
         if n == 0:
             print("[RECORD] episode not saved: no frames", flush=True)
-            return None
-        index = self.first_episode_index + self.queued
-        self._write_predictions(index, meta.get("action_horizon"), queries)
+            return
+        self._write_predictions(self.first_episode_index + self.queued, meta.get("action_horizon"))
         instruction = meta.get("instruction")
         if instruction == "":  # LeRobot tasks can't be empty; meta keeps the exact "" the policy got
             instruction = self.EMPTY_TASK_LABEL
@@ -289,21 +265,12 @@ class EvalEpisodeRecorder:
             "meta": meta,
         })
         self.queued += 1
-        print(f"[RECORD] episode {index} queued: {n} frames ({n / self.fps:.1f} s), success={meta['success']}",
-              flush=True)
-        return index
+        print(f"[RECORD] episode queued: {n} frames ({n / self.fps:.1f} s), success={meta['success']}", flush=True)
 
-    def drop(self, why, env_id=None):
-        """Discard env_id's open episode (None: every env's)."""
-        for i in (list(self.frames) if env_id is None else [env_id]):
-            if self.frames.get(i) is not None:
-                print(f"[RECORD] episode discarded: {why}", flush=True)
-            self.frames.pop(i, None)
-            self.queries.pop(i, None)
-
-    def backlog(self) -> int:
-        """Episodes queued but not yet written."""
-        return self.queued - self.writer.num_recorded_episodes
+    def drop(self, why):
+        if self.frames is not None:
+            print(f"[RECORD] episode discarded: {why}", flush=True)
+        self.frames = None
 
     def wait_until_written(self, stall_s=300):
         """The writer saves episodes on a background thread; wait for it before exiting."""
@@ -318,162 +285,6 @@ class EvalEpisodeRecorder:
             time.sleep(0.5)
         print(f"[RECORD] {self.writer.num_recorded_episodes} episode(s) written to {self.writer.dataset_root}",
               flush=True)
-
-
-THROUGHPUT_FILE = "eval_throughput.json"  # meta/: per run, envs, episodes, wall time and rates
-REPORT_S = 60.0  # --scenes: seconds between progress lines
-
-
-def run_scenes(env, tests, policies, recorder, episode_meta, manifest, run_id):
-    """--scenes: replay the manifest's episodes on every env, then close the app.
-
-    Each env runs one episode at a time: the warm-up (``scene_manifest.WARMUP_STEPS`` of ``INITIAL_ACTION``), the
-    start-state check and target (``TestEpisodes.begin``), then its own policy client until a vial is placed or the
-    episode's time limit. Then it waits for its next scene. One waiting env is reset per env.step(), alone, so that
-    its reset events draw from its own scene seed; the other envs keep running. An episode that starts differently
-    from the manifest stops the run (exit code 3), as with one env. Episodes are recorded in the order they end;
-    ``manifest_episode`` and ``env_id`` in eval_results.jsonl say which scene and env each one was.
-    """
-    u = env.unwrapped
-    n_envs = u.num_envs
-    max_len = int(u.max_episode_length)
-    warmup = scene_manifest.WARMUP_STEPS
-    initial = torch.tensor(scene_manifest.INITIAL_ACTION, device=u.device)
-    robot = u.scene["robot"]
-    tag = (lambda i: f" env{i}") if n_envs > 1 else (lambda i: "")
-    with torch.inference_mode():
-        obs, _ = env.reset()  # every env together, unseeded: each then gets its own scene, one reset per step
-    u._eval_scene_done = torch.zeros(n_envs, dtype=torch.bool, device=u.device)
-    u.scene_seeds = {}
-    state = ["waiting"] * n_envs  # running | waiting (for its seeded reset) | idle (no episodes left)
-    queue = deque(range(n_envs))
-    steps = [0] * n_envs
-    layout = [None] * n_envs
-    hold = initial.repeat(n_envs, 1)  # action of an env that isn't running
-    actions = hold.clone()
-    done = successes = named = 0
-    env_steps = 0
-    max_backlog = max(2, n_envs)  # episodes queued for the writer before the sim waits (each holds ~2 GB)
-    t0 = t_report = time.time()
-    done_at_report, steps_at_report, paused_s = 0, 0, 0.0
-    while simulation_app.is_running() and any(st != "idle" for st in state):
-        if recorder is not None and recorder.backlog() >= max_backlog:
-            t_pause = time.time()  # the sim only advances in env.step, so waiting changes no episode
-            print(f"[RECORD] writer backlog {recorder.backlog()}: the sim waits until it is down to "
-                  f"{max_backlog // 2}", flush=True)
-            while recorder.backlog() > max_backlog // 2:
-                time.sleep(0.5)
-            paused_s += time.time() - t_pause
-        with torch.inference_mode():
-            renew = None  # the env reset inside this step
-            while queue and renew is None:
-                i = queue.popleft()
-                if tests.prepare(i):  # sets its scene seed and vials in the rack for the reset
-                    renew = i
-                else:
-                    state[i] = "idle"  # every episode is assigned
-            u._eval_scene_done.zero_()
-            if renew is not None:
-                u._eval_scene_done[renew] = True
-            for i in range(n_envs):
-                if state[i] != "running":
-                    actions[i] = hold[i]
-                    continue
-                if steps[i] < warmup:  # the vials settle (the manifest's start state is read after this)
-                    actions[i] = initial
-                else:
-                    if steps[i] == warmup:  # the policy is about to see the scene for the first time
-                        try:
-                            planned = tests.begin(i)
-                        except scene_manifest.SceneMismatch as e:  # stop cleanly; Kit would turn SystemExit into 0
-                            print(e, flush=True)
-                            if recorder is not None:
-                                recorder.drop("scene doesn't match the manifest")
-                                recorder.wait_until_written()
-                            env.close()
-                            sys.stdout.flush()
-                            os._exit(scene_manifest.SceneMismatch.EXIT_CODE)
-                        policies[i].set_instruction(planned["instruction"])
-                        try:
-                            layout[i] = scene_layout(u, i)
-                        except Exception as e:  # documenting the scene must never stop an eval
-                            layout[i] = {"error": repr(e)}
-                            print(f"[WARN]: scene layout not recorded: {e!r}", flush=True)
-                    actions[i] = policies[i].get_action(obs["policy"]["joint_pos_obs"][i].clone(), obs["visual"],
-                                                        env_id=i)
-                    if recorder is not None:
-                        recorder.capture_prediction(steps[i], policies[i].pop_new_chunk(), i)
-                if recorder is not None:
-                    recorder.capture(obs, actions, steps[i], i)
-            obs, _, _, _, _ = env.step(actions)
-            u.scene_seeds = {}
-            for i in range(n_envs):
-                if state[i] != "running":
-                    continue
-                steps[i] += 1
-                env_steps += 1
-                placed = tests.step(i)  # a vial that started on the table is placed: the episode ends
-                timed_out = not placed and steps[i] >= max_len
-                if not (placed or timed_out):
-                    continue
-                done += 1
-                test = tests.end(i)
-                success = test["success"]
-                named += success is not None
-                successes += success is True
-                if success is None:  # a control trial: nothing to name, report what happened
-                    outcome = f"CONTROL, placed {test['placed']}" if test["placed"] else "CONTROL, nothing placed"
-                elif success:
-                    outcome = "SUCCESS"
-                else:
-                    outcome = f"WRONG VIAL ({test['placed']})" if test["placed"] else "TIMEOUT"
-                    outcome += f", target reached {test['phase']}"
-                print(f"[EPISODE {done}/{tests.total}{tag(i)}] manifest episode {test['manifest_episode']}: {outcome} "
-                      f"after {steps[i]} steps ({steps[i] * u.step_dt:.1f} s)", flush=True)
-                if recorder is not None:
-                    meta = episode_meta(success, placed, timed_out, steps[i], test, layout[i], done)
-                    recorder.finish({**meta, "env_id": i, "action_horizon": policies[i].action_horizon}, i)
-                state[i] = "waiting"
-                queue.append(i)
-                hold[i] = _t(robot.data.joint_pos)[i, :6]
-            if renew is not None:  # reset inside this step: its obs show the new scene
-                state[renew] = "running"
-                steps[renew] = 0
-                layout[renew] = None
-                policies[renew].reset()
-                if recorder is not None:
-                    recorder.start(renew)
-        if time.time() - t_report > REPORT_S:
-            dt = time.time() - t_report
-            print(f"[SCENES] {time.time() - t0:.0f} s: {done}/{tests.total} episodes, named-vial success "
-                  f"{successes}/{named} | last {dt:.0f} s: {3600 * (done - done_at_report) / dt:.0f} episodes/h, "
-                  f"{(env_steps - steps_at_report) / dt:.1f} env-steps/s"
-                  + (f", writer backlog {recorder.backlog()}" if recorder is not None else ""), flush=True)
-            t_report, done_at_report, steps_at_report = time.time(), done, env_steps
-
-    wall = time.time() - t0
-    rates = {"num_envs": n_envs, "episodes": done, "env_steps": env_steps, "wall_s": round(wall, 1),
-             "paused_for_writer_s": round(paused_s, 1), "episodes_per_hour": round(3600 * done / wall, 1),
-             "env_steps_per_s": round(env_steps / wall, 2), "gpu": torch.cuda.get_device_name(0)
-             if torch.cuda.is_available() else None}
-    print(f"[INFO]: Evaluated {done} episodes on {n_envs} env(s) in {wall / 60:.1f} min "
-          f"({rates['episodes_per_hour']:.0f} episodes/h, {rates['env_steps_per_s']:.1f} env-steps/s)", flush=True)
-    print(f"[INFO]: Named-vial success: {successes}/{named}" + (f" ({100 * successes / named:.1f}%)" if named else ""),
-          flush=True)
-    print(f"[SCENES] {tests.checked}/{tests.total} episodes started as in the manifest", flush=True)
-    if recorder is not None:
-        meta_dir = Path(recorder.writer.dataset_root) / "meta"
-        path = meta_dir / "eval_scenes" / f"{manifest['name']}_{manifest['_sha256'][:12]}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)  # the card points to it; keep it with its episodes
-        path.write_bytes(Path(args_cli.scenes).read_bytes())
-        path = meta_dir / THROUGHPUT_FILE
-        runs = json.loads(path.read_text()) if path.exists() else {}
-        runs[run_id] = rates
-        path.write_text(json.dumps(runs, indent=1))
-        recorder.drop("evaluation finished")
-        recorder.wait_until_written()
-    env.close()
-    simulation_app.close()
 
 
 def main():
@@ -497,9 +308,8 @@ def main():
         if args_cli.task != manifest["fingerprint"]["task"]:
             raise SystemExit(f"[ERROR]: --task {args_cli.task}, but the manifest's scenes are of "
                              f"{manifest['fingerprint']['task']}")
-    if test_cfg and (args_cli.num_envs or 1) != 1:
-        raise SystemExit("[ERROR]: --test_plan runs one env (its scenes are planned one at a time); freeze them with "
-                         "make_scene_manifest.py and run --scenes with --num_envs")
+    if (test_cfg or manifest) and (args_cli.num_envs or 1) != 1:
+        raise SystemExit("[ERROR]: --test_plan / --scenes run one env (scenes are seeded one reset at a time)")
 
     # parse configuration
     env_cfg = parse_env_cfg(
@@ -531,18 +341,9 @@ def main():
                                                        scene_manifest.fingerprint(env_cfg, args_cli.task))
         for d in scene_drift:
             print(f"[SCENES] since the manifest was written: {d}", flush=True)
-        # the loop ends and resets each env itself, one per step (seeded): the task's time-out and success terms
-        # would reset envs on their own, several in one step, unseeded
-        env_cfg.terminations = _SceneTerminationsCfg()
-        if per_env_sky(env_cfg):
-            print(f"[SCENES] {env_cfg.scene.num_envs} envs: the dome light is per env, each env's sky is its own scene's",
-                  flush=True)
 
     # create environment
     env = gym.make(args_cli.task, cfg=env_cfg)
-    line = match_single_env_render(env)  # keep each env's images the same as with one env
-    if line:
-        print(f"[INFO]: {line}", flush=True)
 
     tests = None
     if test_cfg is not None:
@@ -560,8 +361,8 @@ def main():
         tests = TestEpisodes(env, manifest=manifest, repeats=args_cli.repeats)
         args_cli.num_episodes = tests.total
         print(f"[SCENES] {args_cli.scenes} (sha256 {manifest['_sha256'][:12]}): {tests.total} {manifest['split']} "
-              f"episodes on {env.unwrapped.num_envs} env(s), scene seeds from {tests.first_seed}; every start is "
-              f"checked against it", flush=True)
+              f"episodes, scene seeds from {tests.first_seed}; every start is checked against it", flush=True)
+        tests.prepare()
 
     # print info (this is vectorized environment)
     print(f"[INFO]: Gym observation space: {env.observation_space}")
@@ -604,13 +405,6 @@ def main():
         lang_instruction=args_cli.lang_instruction,
     )
     policy.connect()
-    policies = [policy]
-    if manifest is not None:  # one client per env: each keeps its own action queue and instruction
-        for _ in range(1, env.unwrapped.num_envs):
-            policies.append(GR00TRemotePolicy(robot_iface=robot_iface, host=args_cli.policy_host,
-                                              port=args_cli.policy_port, action_horizon=args_cli.action_horizon,
-                                              lang_instruction=args_cli.lang_instruction))
-            policies[-1].connect()
 
     # optional dataset of every evaluated episode
     recorder = None
@@ -654,7 +448,7 @@ def main():
 
         recorder.run_info_fn = run_record
 
-    def episode_meta(success, terminated, truncated, steps, test=None, layout=None, episode=None):
+    def episode_meta(success, terminated, truncated, steps, test=None):
         return {
             "eval_run": run_id,
             "success": None if success is None else bool(success),  # None: a trial without a named vial
@@ -662,7 +456,7 @@ def main():
             "truncated": bool(truncated),
             "env_steps": int(steps),
             "duration_s": round(steps * env.unwrapped.step_dt, 3),
-            "eval_episode": episode,
+            "eval_episode": num_episodes,
             "env_task": args_cli.task,
             "seed": args_cli.seed,
             "instruction": args_cli.lang_instruction,
@@ -671,10 +465,6 @@ def main():
             "layout": layout,  # where the rack and vials were when the policy first saw the scene
             **(test or {}),  # --test_plan: scene seed, target, instruction, placed vial, named / any vial success
         }
-
-    if manifest is not None:
-        run_scenes(env, tests, policies, recorder, episode_meta, manifest, run_id)
-        return
 
     # reset environment
     obs, _ = env.reset()
@@ -785,7 +575,7 @@ def main():
                 print(f"[EPISODE {num_episodes}] {outcome} after {step} steps "
                       f"({step * env.unwrapped.step_dt:.1f} s)", flush=True)
                 if recorder is not None:
-                    recorder.finish(episode_meta(success, is_terminated, is_truncated, step, test, layout, num_episodes))
+                    recorder.finish(episode_meta(success, is_terminated, is_truncated, step, test))
 
                 # Reset for next episode
                 obs, _ = env.reset()
@@ -833,6 +623,13 @@ def main():
                         reports = json.loads(path.read_text()) if path.exists() else {}
                         reports[run_id] = report
                         path.write_text(json.dumps(reports, indent=1, default=str))
+                if manifest is not None:
+                    print(f"[SCENES] {tests.checked}/{tests.total} episodes started as in the manifest", flush=True)
+                    if recorder is not None:  # the card points to it; keep it with the episodes it describes
+                        path = (Path(recorder.writer.dataset_root) / "meta" / "eval_scenes"
+                                / f"{manifest['name']}_{manifest['_sha256'][:12]}.json")
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(Path(args_cli.scenes).read_bytes())
                 if recorder is not None:
                     recorder.drop("evaluation finished")  # the reset after the last episode opened a new one
                     recorder.wait_until_written()
