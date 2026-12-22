@@ -123,13 +123,15 @@ def language_episodes(env, cfg, action):
             env.step(action)
         ctrl.reset(scene_seed=seed)
         snap = ctrl.scene_snapshot(None)
-        trials = (f"{len(snap['vials'])} vials off the rack, wanted {c}" if len(snap["vials"]) != c else
+        start = scene_manifest.start_state(u)
+        unseated = scene_manifest.unseated_rack_vials(start)
+        trials = (f"rack vial not seated ({', '.join(unseated)} above seated)" if unseated else
+                  f"{len(snap['vials'])} vials off the rack, wanted {c}" if len(snap["vials"]) != c else
                   lt.scene_trials(snap, enabled, ref_types, controls, args_cli.custom_instruction,
                                   random.Random(f"{seed}/language")))
         if isinstance(trials, str):
             skipped.append({"scene_seed": seed, "vials_on_table": c, "why": trials})
             continue
-        start = scene_manifest.start_state(u)
         scene = sum(done.values())
         done[c] += 1
         for t in trials:
