@@ -152,8 +152,8 @@ docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12
 
 - Scenes have 2 or 3 vials on the table, in the config's shares; the third vial, if any, starts in the rack. A
   scene is used only if its neighbours are far enough apart in bearing for ordinals, and every vial can be named
-  by each "in turn" reference type (so the caps on the table are all different). Skipped scenes are logged with
-  the reason.
+  by each "in turn" reference type (so the caps on the table are all different), and its rack vial is seated
+  (as for closed-loop manifests). Skipped scenes are logged with the reason.
 - **Trials per scene** (`utils/language_trials.py`), all from the same start state:
   - *named* (protocol part 1): every vial named in turn by cap colour, by ordinal from the left and by ordinal from
     the right, with the training rows' exact wording, plus "nearest" when one vial is clearly nearest. Only rows
@@ -287,8 +287,8 @@ not be comparable: layout.vials.2.xy.1: 0.0832 != 0.1047  layout.vials.2.z: 0.14
 Cause: the eval reset puts k vials into k random slots; now and then one settles on the rim or on another vial
 instead of in its slot. It still counts as `in_rack`, but where it comes to rest varies between runs, and it can
 fall into the free slot during the trial. All training starts have their rack vials seated.
-Fix: `--test_plan` and `make_scene_manifest.py` skip such scenes (`rack vial not seated`). Manifests written
-before this can contain them: write them again.
+Fix: `--test_plan` and `make_scene_manifest.py` (closed-loop and `--language`) skip such scenes
+(`rack vial not seated`). Manifests written before this can contain them: write them again.
 
 **A vial left standing on the rack's rim counts as placed.**
 Symptom: `so101_vials_lang_big_v1_val` episode 30 (scene 1002042) is a saved demo, but its `layout_end` has
