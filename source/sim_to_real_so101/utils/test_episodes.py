@@ -46,7 +46,7 @@ class TestEpisodes:
                    "target_cap", "target_side", "instruction")
 
     def __init__(self, env, cfg: RunConfig | None = None, episodes: int | None = None, split: str = "test",
-                 manifest: dict | None = None, first_scene: int = 0):
+                 manifest: dict | None = None, first_scene: int = 0, repeats: int = 1):
         from sim_to_real_so101.utils.vial_pick_place import PickPlaceCfg, VialPickPlaceController
 
         if (cfg is None) == (manifest is None):
@@ -54,6 +54,11 @@ class TestEpisodes:
         self.u = env.unwrapped
         self.cfg = cfg
         self.manifest = manifest
+        if repeats < 1:
+            raise ValueError(f"repeats must be >= 1, not {repeats}")
+        self.repeats = repeats
+        # manifest mode: every episode `repeats` times in a row (a sampling policy gives each repeat its own rollout)
+        self.episodes = [] if manifest is None else [(ep, r) for ep in manifest["episodes"] for r in range(repeats)]
         self.plan = TestPlan(cfg, episodes, split=split, first_scene=first_scene) if cfg is not None else None
         # used as a sensor only: scene snapshot for the target choice, vial poses and rack membership
         self.ctrl = VialPickPlaceController(env, cfg=PickPlaceCfg(verbose=False), env_id=0)
@@ -66,7 +71,7 @@ class TestEpisodes:
 
     @property
     def total(self) -> int:
-        return len(self.manifest["episodes"]) if self.manifest is not None else self.plan.total
+        return len(self.episodes) if self.manifest is not None else self.plan.total
 
     @property
     def first_seed(self) -> int:
@@ -75,9 +80,8 @@ class TestEpisodes:
     def prepare(self) -> None:
         """Set the seed and the vials in the rack of the scene the next reset starts."""
         if self.manifest is not None:
-            eps = self.manifest["episodes"]
-            ep = eps[min(self.scene_i, len(eps) - 1)]  # past the end: the reset after the last episode
-            self.next = (ep["scene_seed"], ep["vials_on_table"], ep)
+            ep = self.episodes[min(self.scene_i, len(self.episodes) - 1)]  # past the end: the reset after the last
+            self.next = (ep[0]["scene_seed"], ep[0]["vials_on_table"], ep)
         else:
             c = self.plan.next_count() or max(self.plan.count_quota)
             self.next = (self.plan.first_seed + self.scene_i, c, None)
@@ -93,6 +97,7 @@ class TestEpisodes:
         self.ctrl.reset(scene_seed=seed)
         start = scene_manifest.start_state(self.u)
         if ep is not None:
+            ep, repeat = ep
             diffs = scene_manifest.compare(ep["start"], start)
             if diffs:
                 raise scene_manifest.SceneMismatch(
@@ -100,7 +105,10 @@ class TestEpisodes:
                     f"{len(diffs)} difference(s), the eval would not be comparable:\n  " + "\n  ".join(diffs[:40]))
             self.checked += 1
             self.cur = {k: ep[k] for k in self.PLAN_FIELDS}
+            if ep.get("language"):  # a language-grounding trial (utils/language_trials.py)
+                self.cur["language"] = {**ep["language"], "repeat": repeat}
             self.cur["scene_manifest"] = self.manifest["_sha256"][:12]
+            self.cur["manifest_episode"] = ep["episode"]
         else:
             choice = self.plan.choose(self.ctrl, c)
             if isinstance(choice, str):
@@ -151,8 +159,10 @@ class TestEpisodes:
         """The episode's result fields for eval_results.jsonl; ``counted=False`` for an episode that was dropped."""
         if self.cur is None:
             return {}
+        # a control trial without a target (empty, generic, absent reference) has no named-vial success
+        named = None if self.cur["target"] is None else self._placed == self.cur["target"]
         res = {**self.cur, "first_lifted": self._first_lifted, "placed": self._placed,
-               "success": self._placed == self.cur["target"], "success_any": self._placed is not None}
+               "success": named, "success_any": self._placed is not None}
         if self.plan is not None:
             self.plan.on_episode_end(0, self.cur["target"], saved=counted, instruction=self.cur["instruction"])
         elif not counted:  # a dropped manifest episode is run again: begin() already pointed past it

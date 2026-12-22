@@ -130,6 +130,64 @@ Replay it with the usual eval command, `--scenes` in place of `--test_plan` and 
   `meta/eval_scenes/<name>_<sha12>.json`. The card names the manifest and its hash, and the per-episode table
   shows each episode's sky. Two evals with the same manifest hash started from the same scenes.
 
+### Language-grounding eval (`--language`)
+
+Does a language-conditioned policy (π0.5, GR00T) pick the vial the instruction names? The protocol (Notion:
+"Language grounding: same scene, different instructions") replays each scene several times, once per instruction.
+A **language manifest** freezes the scenes and their trials:
+
+```bash
+docker exec -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12) \
+  -e PYTHONPATH=/workspace/Sim-to-Real-SO-101-Workshop/source \
+  -w /workspace/Sim-to-Real-SO-101-Workshop teleop \
+  /usr/local/bin/python source/sim_to_real_so101/scripts/make_scene_manifest.py \
+    --plan source/sim_to_real_so101/configs/datagen/big.yaml --split val --first_scene <past the val demos> \
+    --language --scenes 40
+```
+
+- Scenes have 2 or 3 vials on the table, in the config's shares; the third vial, if any, starts in the rack. A
+  scene is used only if its neighbours are far enough apart in bearing for ordinals, and every vial can be named
+  by each "in turn" reference type (so the caps on the table are all different). Skipped scenes are logged with
+  the reason.
+- **Trials per scene** (`utils/language_trials.py`), all from the same start state:
+  - *named* (protocol part 1): every vial named in turn by cap colour, by ordinal from the left and by ordinal from
+    the right, with the training rows' exact wording, plus "nearest" when one vial is clearly nearest. Only rows
+    enabled in the config are used. A 3-vial scene gets 9 or 10 named trials; a 2-vial scene 6 or 7.
+  - *control* (part 3): `empty` (""), `generic` ("Put a vial in the rack"), `absent` ("Put the vial with the
+    green cap in the rack"; no cap is green), `paraphrase` (unseen wording that names a vial by its cap: "Grab the
+    pink one and put it in the rack"), and any `--custom_instruction` text. Only `paraphrase` has a target.
+  - `--ref_types` and `--controls` take subsets.
+- Each trial records every vial's position from the robot's point of view (`left`, `middle`, `right`) for the
+  confusion by position and the mirror rate (part 2). Part 4 (reorient vs put) needs phase-label models and
+  reorient episodes, which the generator doesn't make yet.
+- Default name: `outputs/scenes/<run_name>_<split>_lang<scenes>[_from<N>].json`.
+
+Run it like any manifest. `--repeats R` plays every trial R times in a row, because a sampling policy (GR00T)
+gives each its own rollout:
+
+```bash
+    lerobot_eval.py --scenes outputs/scenes/so101_vials_lang_big_v1_val_lang40_from<N>.json --repeats 3 \
+      --episode_length_s 40 --policy_host 127.0.0.1 --policy_port 5555 --repo_id ... --repo_root outputs/<run>
+```
+
+- Each episode's `eval_results.jsonl` line gets `language` (scene, kind, control, trial, positions, named
+  position, repeat) and `manifest_episode`. A trial without a target has `success: null` (named-vial success
+  doesn't apply); `success_any` still says whether some vial was placed. The empty instruction is stored as ""
+  in meta; its dataset task reads `(empty instruction)`, because a LeRobot task can't be empty.
+- **Metrics** (`utils/language_metrics.py`). *Picked* is the first vial lifted off the table, the policy's choice
+  even when it then fails to place it:
+  - **target accuracy**: picked = named, against chance = 1 / vials on the table; also per reference type
+  - **named success** and **task success** (any vial in the rack)
+  - **instruction sensitivity**: in each scene × reference type × repeat whose trials name different vials, does
+    the picked vial change? Near 0 means the language is ignored
+  - **mirror rate**: ordinal trials naming the left or right vial where the mirrored one was picked
+  - the confusion of named vs picked position, and per control what was picked and placed
+- The card gets a "Language grounding" section; on the host,
+  `python source/sim_to_real_so101/scripts/language_summary.py --root outputs/<run> [--json metrics.json]` prints
+  the same tables.
+- Develop and choose checkpoints on validation scenes (`--split val --first_scene` past the demos); a test
+  language manifest is for the final result only.
+
 ### Action horizon
 
 `--action_horizon` is the number of env steps executed per server query. A policy is trained to play

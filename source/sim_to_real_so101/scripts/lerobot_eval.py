@@ -91,6 +91,13 @@ parser.add_argument(
     default="Pick up the vial and place it in the rack",
     help="Language instruction for the policy",
 )
+parser.add_argument(
+    "--repeats",
+    type=int,
+    default=1,
+    help="With --scenes: run every manifest episode this many times in a row (a sampling policy such as GR00T gives "
+    "each repeat its own rollout; the language-grounding protocol repeats every scene and instruction R times).",
+)
 parser.add_argument("--rerun", action="store_true", default=False, help="Enable Rerun visualization")
 parser.add_argument(
     "--repo_id",
@@ -164,6 +171,7 @@ class EvalEpisodeRecorder:
     """
 
     PREDICTIONS_DIR = "eval_predictions"
+    EMPTY_TASK_LABEL = "(empty instruction)"  # the dataset's task for an episode whose instruction was ""
 
     RUNS_FILE = "eval_runs.jsonl"
 
@@ -246,6 +254,8 @@ class EvalEpisodeRecorder:
             return
         self._write_predictions(self.first_episode_index + self.queued, meta.get("action_horizon"))
         instruction = meta.get("instruction")
+        if instruction == "":  # LeRobot tasks can't be empty; meta keeps the exact "" the policy got
+            instruction = self.EMPTY_TASK_LABEL
         self.writer.episode_queue.put({
             **({"tasks": [instruction] * n} if instruction and instruction != self.task else {}),
             "action_buffers": np.stack(f["action"]).astype(np.float32),
@@ -290,6 +300,8 @@ def main():
 
         test_cfg = RunConfig.load(args_cli.test_plan)
         args_cli.task = args_cli.task or f"{test_cfg.task_env}-Eval"
+    if args_cli.repeats != 1 and not args_cli.scenes:
+        raise SystemExit("[ERROR]: --repeats needs --scenes")
     if args_cli.scenes:
         manifest = scene_manifest.load(args_cli.scenes)
         args_cli.task = args_cli.task or manifest["fingerprint"]["task"]
@@ -346,7 +358,7 @@ def main():
     if manifest is not None:
         from sim_to_real_so101.utils.test_episodes import TestEpisodes
 
-        tests = TestEpisodes(env, manifest=manifest)
+        tests = TestEpisodes(env, manifest=manifest, repeats=args_cli.repeats)
         args_cli.num_episodes = tests.total
         print(f"[SCENES] {args_cli.scenes} (sha256 {manifest['_sha256'][:12]}): {tests.total} {manifest['split']} "
               f"episodes, scene seeds from {tests.first_seed}; every start is checked against it", flush=True)
@@ -439,7 +451,7 @@ def main():
     def episode_meta(success, terminated, truncated, steps, test=None):
         return {
             "eval_run": run_id,
-            "success": bool(success),
+            "success": None if success is None else bool(success),  # None: a trial without a named vial
             "terminated": bool(terminated),
             "truncated": bool(truncated),
             "env_steps": int(steps),
@@ -555,7 +567,9 @@ def main():
 
                 success_rate = (num_successes / num_episodes) * 100
                 outcome = "SUCCESS" if success else "TIMEOUT"
-                if test is not None and not success:
+                if test is not None and success is None:  # a control trial: nothing to name, report what happened
+                    outcome = f"CONTROL, placed {test['placed']}" if test["placed"] else "CONTROL, nothing placed"
+                elif test is not None and not success:
                     outcome = f"WRONG VIAL ({test['placed']})" if test["placed"] else "TIMEOUT"
                 print(f"[EPISODE {num_episodes}] {outcome} after {step} steps "
                       f"({step * env.unwrapped.step_dt:.1f} s)", flush=True)
