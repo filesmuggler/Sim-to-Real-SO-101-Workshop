@@ -6,8 +6,8 @@ The episodes match the training data's distribution: scenes from the config's te
 (``seed + seed_offsets["test"] + i``, never used for demos) or, for choosing a checkpoint, its validation range,
 3, 2 and 1 vials on the table in the config's ``vials_on_table`` shares (the other vials start standing in the
 rack), and the config's task rows in the shares the generator would give them. Each episode names its target vial
-with the row's instruction, like the training data. Success is the named vial standing in the rack; "any vial"
-counts a wrong vial placed too. Vials that started in the rack never count. A failed episode is labelled with
+with the row's instruction, like the training data. Success is the named vial placed: seated cap-up in a slot with
+the gripper clear of it for CONFIRM_S without a break; "any vial" counts a wrong vial placed too. Vials that started in the rack never count. A failed episode is labelled with
 the deepest phase its target reached (:attr:`TestEpisodes.PHASES`).
 
 Two modes:
@@ -41,11 +41,15 @@ def configure_env_cfg(env_cfg) -> None:
 
 
 class TestEpisodes:
-    CONFIRM_STEPS = 25  # a vial must stand in the rack this many env steps in a row to count as placed
+    # placed: seated (VialPickPlaceController._in_rack) cap-up, neither gripper finger touching it, this long in a row
+    CONFIRM_S = 1.0
+    CAP_UP = 0.9  # cap-up: the vial's axis (root to cap) has at least this z component
+    CLEAR_N = 0.1  # the gripper is clear of a vial when its contact force with the fixed finger and the jaw is below
+    CONTACT_SENSORS = ("contact_gripper", "contact_grasp")  # fixed finger, jaw; filtered on vial_1..3 in that order
     LIFT_M = 0.03  # a vial counts as lifted once its root is this much above where it started
     # the deepest phase a vial that started on the table reached, in order: never lifted; lifted; held over the rack
-    # (centre inside its footprint); in a slot (centre below the rack's top); seated (VialPickPlaceController._in_rack)
-    # but not for CONFIRM_STEPS in a row; placed (seated CONFIRM_STEPS in a row, the success test)
+    # (centre inside its footprint); in a slot (centre below the rack's top); seated at some step (either way up,
+    # held or not) but never placed; placed (the success test)
     PHASES = PHASES
     MAX_SKIPS_IN_A_ROW = 50  # scenes in a row that can't serve the plan: something is wrong, stop
     PLAN_FIELDS = ("split", "scene_seed", "vials_on_table", "vials_in_rack_at_start", "task_id", "ref_type", "target",
@@ -69,6 +73,8 @@ class TestEpisodes:
         # used as a sensor only: scene snapshot for the target choice, vial poses and rack membership
         self.ctrl = VialPickPlaceController(env, cfg=PickPlaceCfg(verbose=False), env_id=0)
         self.n_vials = len(self.ctrl.vial_names)
+        self.confirm_steps = max(1, round(self.CONFIRM_S / self.u.step_dt))
+        self._sensors = None  # looked up at the first step(): a manifest writer that never steps doesn't need them
         self.scene_i = 0
         self.next = None  # (scene seed, vials on the table, manifest episode or None) of the next reset's scene
         self.cur = None  # the running episode's plan fields
@@ -144,6 +150,9 @@ class TestEpisodes:
         self._z0 = {n: self._z(n) for n in self._on_table}
         self._streak = dict.fromkeys(self._on_table, 0)
         self._phase = dict.fromkeys(self._on_table, 0)  # index into PHASES, the deepest reached so far
+        # per vial, how it was seated: cap down, cap up but touched by the gripper, cap up and clear; and the longest
+        # cap-up-and-clear run (env steps)
+        self._seated = {n: {"cap_down": False, "held": False, "released": False, "longest": 0} for n in self._on_table}
         self._first_lifted = None
         self._placed = None
         sky = next((v for v in start["lights"].values() if v.get("texture")), {})
@@ -158,20 +167,47 @@ class TestEpisodes:
         placed, the episode ends."""
         if self.cur is None:
             return False
+        touched = self._touched()
         for n in self._on_table:
             lifted = self._z(n) > self._z0[n] + self.LIFT_M
             if self._first_lifted is None and lifted:
                 self._first_lifted = n
             seated = self.ctrl._in_rack(n)
-            self._streak[n] = self._streak[n] + 1 if seated else 0
-            if self._placed is None and self._streak[n] >= self.CONFIRM_STEPS:
+            ok = False
+            if seated:
+                st = self._seated[n]
+                if float(self.ctrl._vial_T(n)[2, 2]) < self.CAP_UP:
+                    st["cap_down"] = True
+                elif n in touched:
+                    st["held"] = True
+                else:
+                    st["released"] = ok = True
+            self._streak[n] = self._streak[n] + 1 if ok else 0
+            if seated:
+                st["longest"] = max(st["longest"], self._streak[n])
+            if self._placed is None and self._streak[n] >= self.confirm_steps:
                 self._placed = n
             self._phase[n] = max(self._phase[n], self._phase_now(n, lifted, seated))
         return self._placed is not None
 
+    def _touched(self) -> set[str]:
+        """Vials the fixed finger or the jaw is in contact with (force above CLEAR_N)."""
+        import torch
+
+        from sim_to_real_so101.mdp._compat import _t
+
+        if self._sensors is None:
+            missing = [s for s in self.CONTACT_SENSORS if s not in self.u.scene.sensors]
+            if missing:
+                raise SystemExit(f"[TEST] the task has no contact sensor(s) {missing}: the success test needs to know "
+                                 "whether the gripper is clear of the vial (VialsToRackSceneCfg has both)")
+            self._sensors = [self.u.scene.sensors[s] for s in self.CONTACT_SENSORS]
+        force = sum(torch.linalg.vector_norm(_t(s.data.force_matrix_w)[0], dim=-1).sum(dim=0) for s in self._sensors)
+        return {n for i, n in enumerate(self.ctrl.vial_names) if float(force[i]) > self.CLEAR_N}
+
     def _phase_now(self, name, lifted, seated) -> int:
         """Index into PHASES of where the vial is now (not the deepest so far)."""
-        if self._streak[name] >= self.CONFIRM_STEPS:
+        if self._streak[name] >= self.confirm_steps:
             return 5
         if seated:
             return 4
@@ -199,6 +235,10 @@ class TestEpisodes:
         res = {**self.cur, "first_lifted": self._first_lifted, "placed": self._placed,
                "success": named, "success_any": self._placed is not None,
                "phase": self.PHASES[phase], "phase_any": self.PHASES[deepest]}
+        if target is not None and self.PHASES[phase] in ("seated", "placed"):  # how the named vial sat in its slot
+            st = self._seated[target]
+            res["seated"] = {"cap_down": st["cap_down"], "held": st["held"], "released": st["released"],
+                             "longest_clear_s": round(st["longest"] * self.u.step_dt, 3)}
         if self.plan is not None:
             self.plan.on_episode_end(0, self.cur["target"], saved=counted, instruction=self.cur["instruction"])
         elif not counted:  # a dropped manifest episode is run again: begin() already pointed past it

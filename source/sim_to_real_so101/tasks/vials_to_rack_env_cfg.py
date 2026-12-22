@@ -121,6 +121,19 @@ class VialsToRackSceneCfg(SO101TaskSceneCfg):
             "{ENV_REGEX_NS}/Vial_3",
         ],
     )
+    # the same on the fixed finger: with contact_grasp, tells whether the gripper is clear of a placed vial
+    # (utils/test_episodes.py, the closed-loop success test)
+    contact_gripper = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/gripper",
+        update_period=0.0,
+        history_length=1,
+        debug_vis=False,
+        filter_prim_paths_expr=[
+            "{ENV_REGEX_NS}/Vial_1",
+            "{ENV_REGEX_NS}/Vial_2",
+            "{ENV_REGEX_NS}/Vial_3",
+        ],
+    )
 
 
 @configclass
