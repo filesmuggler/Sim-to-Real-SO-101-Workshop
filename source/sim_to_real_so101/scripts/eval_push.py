@@ -285,7 +285,7 @@ def test_results(res: list[dict]) -> list[str]:
            f"own scene from the config's {split} seed range, with 3, 2 or 1 vials on the table (the others start "
            "standing in the rack) "
            "and an instruction from the config's task rows, in the training data's shares. **Named vial**: the vial "
-           "the instruction names ended up standing in the rack (confirmed for 25 env steps). **Any vial**: some "
+           "the instruction names was placed: seated cap-up in a slot with the gripper clear of it for 1 s. **Any vial**: some "
            "vial that started on the table did. Vials that started in the rack never count.", "",
            "| Episodes | Named vial | Any vial |", "|---|---|---|", f"| all {len(test)} | {rates(test)} |", ""]
     named = [r for r in test if r["success"] is not None]
@@ -307,8 +307,8 @@ def test_results(res: list[dict]) -> list[str]:
         pmf = phase_pmf(failed)
         out += ["", f"**Failures by the deepest phase the named vial reached** ({len(failed)} failed episodes): "
                 "`not_lifted` never lifted 3 cm; `lifted` lifted, never over the rack; `over_rack` held over the "
-                "rack, never in a slot; `in_slot` centre below the rack's top, never seated; `seated` seated, not for "
-                "25 env steps in a row.", "",
+                "rack, never in a slot; `in_slot` centre below the rack's top, never seated; `seated` seated at some "
+                "step (cap-down, still held, or let go but not for 1 s), never placed.", "",
                 "| Deepest phase | Episodes | Share |", "|---|---|---|"]
         out += [f"| {ph} | {pmf[ph]['k']} | {100 * pmf[ph]['share']:.0f}% |" for ph in PHASES if ph != "placed"]
     out += ["", "| Episode | Scene seed | Vials on the table | Instruction | Target (cap, side) | Sky | First lifted | "

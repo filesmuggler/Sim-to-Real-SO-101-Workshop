@@ -48,10 +48,15 @@ ever recorded from. `--test_plan <config>` runs them closed loop, in the trainin
   slot) is skipped and logged. The choice happens before the policy acts, so every policy gets the same scenes
   (checked: identical start layouts across runs, also with a different action horizon, to 0.1 mm);
 - the env's own success termination is off. It fires on any vial in the rack, also one that started there and
-  was brushed. The episode ends when a vial that started on the table is seated in a slot for 25 env steps, or at
-  the time limit. Seated: upright, inside the rack, its centre within 3 mm of 0.0568 m above the rack's root
-  (`SEATED_DZ_M` in `utils/vial_pick_place.py`); a vial standing on the rim or on another vial is not placed.
-  **Named vial** = that vial is the one the instruction names; **any vial** = some vial was placed.
+  was brushed. The episode ends when a vial that started on the table is **placed**, or at the time limit.
+  Placed: seated in a slot **cap-up**, with **neither gripper finger touching it**, for **1 s** (60 env steps)
+  without a break. Seated: upright, inside the rack, its centre within 3 mm of 0.0568 m above the rack's root
+  (`SEATED_DZ_M` in `utils/vial_pick_place.py`); a vial standing on the rim or on another vial is not seated.
+  Cap-up: the vial's axis from root to cap has a z component of at least 0.9. Clear: the contact force between
+  the vial and the fixed finger (`contact_gripper`) and the jaw (`contact_grasp`) is below 0.1 N. A vial
+  seated cap-down, or seated but still held, is not placed. The constants are `CONFIRM_S`, `CAP_UP` and
+  `CLEAR_N` in `utils/test_episodes.py`. **Named vial** = that vial is the one the instruction names; **any
+  vial** = some vial was placed.
 
 ```bash
 docker exec -d -e SIM2REAL_CODE_VERSION=$(git describe --always --dirty --abbrev=12) \
@@ -205,8 +210,13 @@ in a control trial without a target). The phases, in order (`PHASES` in `utils/t
 | `lifted` | was lifted, but its centre never got over the rack's footprint while lifted |
 | `over_rack` | was held over the rack, but its centre never went below the rack's top (73 mm) |
 | `in_slot` | went into a slot (centre over the rack, below its top), but was never seated |
-| `seated` | was seated (the success test) at some step, but not for 25 steps in a row |
-| `placed` | seated 25 steps in a row: a success if it is the named vial |
+| `seated` | was seated at some step (either way up, held or not), but never placed |
+| `placed` | seated cap-up with the gripper clear for 1 s: a success if it is the named vial |
+
+When the named vial reached `seated` or `placed`, the episode also records `seated`: `cap_down` (it sat
+cap-down at some step), `held` (it sat cap-up while a finger touched it), `released` (it sat cap-up and
+clear) and `longest_clear_s` (the longest cap-up-and-clear run). A `seated` failure with `released` false and
+`held` true was never let go; with `released` true it was let go but didn't stay 1 s.
 
 A failed episode's `phase` says where the attempt stopped. The console prints it for each failure
 (`TIMEOUT, target reached in_slot`), and the card has a table of failures by phase. Evals recorded before
@@ -345,6 +355,18 @@ Fix: a vial is placed only when its centre is within 3 mm of the seated height. 
 vial on the rim as a success: check the `layout` (`z` of an `in_rack` vial minus the rack's `z`) before comparing
 them with newer ones. The layout's `state` is still `in_rack` for such a vial, so `unseated_rack_vials` can find
 it.
+
+**A vial seated cap-down, or still in the gripper, counts as placed.**
+Symptom: the ACT experiment defines success as the vial seated cap-up with the gripper clear for 1 s; the
+closed-loop test passed a vial seated for 25 env steps (0.42 s) either way up, also one the policy still held.
+Cause: `_in_rack` checks only that the vial's axis is vertical (`abs` of its z component), and nothing looked at
+the gripper's contacts. (A cap-down vial dropped into a slot rested higher, its cap being wider than the body, and
+failed the 3 mm test anyway; the cap-up check makes the rule explicit.)
+Fix: `TestEpisodes` counts a vial as placed only when it is seated, cap-up, and neither finger touches it, for 1 s
+without a break (`contact_gripper` on the fixed finger was added next to `contact_grasp` on the jaw).
+`--test_plan` and `--scenes` evals run before this used the 25-step rule: their successes are not comparable with
+newer ones. The env's own success termination (plain `lerobot_eval.py` runs, `vial_placed_on_rack_termination`)
+still uses the old rule.
 
 
 **ACT reaches the object, then hovers and stutters next to it.**
