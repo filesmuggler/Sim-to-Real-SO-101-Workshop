@@ -61,6 +61,16 @@ Paths in the Code column are relative to `source/sim_to_real_so101/` unless they
     the targets in the real-robot eval, never recorded as demos.
 - **Lessons go in the matching `docs/<area>.md`** as symptom → cause → fix, with the exact error text.
   New areas get a page and a row in `docs/README.md`.
+- **Present every eval and experiment result as a claude.ai artifact page**, never as a long chat answer or a
+  local image path. The chat reply is a short summary and the link. The page has:
+  - the finding as its title, and the key figures;
+  - the charts (success with Wilson bars, or the loss curves);
+  - a frame strip per episode, with its instruction, scene seed, target and the phase it reached;
+  - eval speed;
+  - the run details (checkpoint, code version, manifest hash, seed, parameters);
+  - what's next.
+
+  The HF card is still required; the page doesn't replace it. No account ids, ARNs or bucket names on the page.
 - **Plans go in Notion, not the repo.** Plans, designs, backlogs and acceptance criteria belong in the
   project's Notion Tasks database. `docs/` is for how things work and how to run them.
 - **This repo is public.** No account ids, instance ids, IPs, key paths, tokens or private links in tracked
