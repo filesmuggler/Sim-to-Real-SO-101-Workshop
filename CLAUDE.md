@@ -71,6 +71,9 @@ Paths in the Code column are relative to `source/sim_to_real_so101/` unless they
   - what's next.
 
   The HF card is still required; the page doesn't replace it. No account ids, ARNs or bucket names on the page.
+  Also file it as a page in the Notion Diary, dated the day of the run, with Type Result and the code versions
+  in Commits. Put a text summary of the key figures first, then the page's HTML uploaded and embedded, then
+  the run details.
 - **Plans go in Notion, not the repo.** Plans, designs, backlogs and acceptance criteria belong in the
   project's Notion Tasks database. `docs/` is for how things work and how to run them.
 - **This repo is public.** No account ids, instance ids, IPs, key paths, tokens or private links in tracked
